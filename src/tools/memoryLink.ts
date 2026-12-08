@@ -4,18 +4,19 @@
  */
 
 import { z } from "zod";
-import { getMemoryById, upsertMemory } from "../services/qdrantService.js";
-import type { MemoryPayload } from "../types/index.js";
+import { getMemoryById, setMemoryPayload } from "../services/qdrantService.js";
 import { jsonResponse, errorResponse } from "../utils/response.js";
 
 /** memory_link 도구의 입력 스키마 */
 export const memoryLinkSchema = z.object({
   /** 관계의 출발점 메모리 UUID (필수) */
-  sourceId: z.string().uuid("유효한 UUID 형식이어야 합니다"),
+  sourceId: z.guid("유효한 UUID 형식이어야 합니다"),
   /** 관계의 도착점 메모리 UUID (필수) */
-  targetId: z.string().uuid("유효한 UUID 형식이어야 합니다"),
+  targetId: z.guid("유효한 UUID 형식이어야 합니다"),
   /** 양방향 관계 설정 여부 (기본: true) */
   bidirectional: z.boolean().default(true),
+  /** 관계 유형(선택, 1-32자). 현재 응답 에코용 — payload 저장 구조는 후속 작업에서 확장. */
+  relation: z.string().min(1).max(32).optional(),
 });
 
 export type MemoryLinkInput = z.infer<typeof memoryLinkSchema>;
@@ -29,10 +30,10 @@ export async function memoryLink(args: MemoryLinkInput) {
     return errorResponse("자기 자신과는 연결할 수 없습니다");
   }
 
-  // 두 메모리 모두 존재하는지 확인 (벡터 포함 조회 - upsert에 필요)
+  // 관계만 기록하므로 벡터를 읽거나 덮어쓸 필요가 없다.
   const [source, target] = await Promise.all([
-    getMemoryById(args.sourceId, true),
-    getMemoryById(args.targetId, true),
+    getMemoryById(args.sourceId),
+    getMemoryById(args.targetId),
   ]);
 
   if (!source) {
@@ -50,13 +51,7 @@ export async function memoryLink(args: MemoryLinkInput) {
   if (!sourceRelated.includes(args.targetId)) {
     sourceRelated.push(args.targetId);
   }
-  const updatedSourcePayload: MemoryPayload = {
-    ...(sourcePayload as unknown as MemoryPayload),
-    relatedIds: sourceRelated,
-    updatedAt: now,
-    store: (sourcePayload.store as MemoryPayload["store"]) || "general",
-  };
-  await upsertMemory(args.sourceId, source.vector!, updatedSourcePayload);
+  await setMemoryPayload(args.sourceId, { relatedIds: sourceRelated, updatedAt: now });
 
   // 양방향이면 target에도 source 연결 추가
   if (args.bidirectional) {
@@ -65,13 +60,7 @@ export async function memoryLink(args: MemoryLinkInput) {
     if (!targetRelated.includes(args.sourceId)) {
       targetRelated.push(args.sourceId);
     }
-    const updatedTargetPayload: MemoryPayload = {
-      ...(targetPayload as unknown as MemoryPayload),
-      relatedIds: targetRelated,
-      updatedAt: now,
-      store: (targetPayload.store as MemoryPayload["store"]) || "general",
-    };
-    await upsertMemory(args.targetId, target.vector!, updatedTargetPayload);
+    await setMemoryPayload(args.targetId, { relatedIds: targetRelated, updatedAt: now });
   }
 
   const sourceTitle = (sourcePayload.title as string) || "(제목 없음)";
@@ -83,5 +72,6 @@ export async function memoryLink(args: MemoryLinkInput) {
     source: { id: args.sourceId, title: sourceTitle },
     target: { id: args.targetId, title: targetTitle },
     bidirectional: args.bidirectional,
+    relation: args.relation,
   });
 }

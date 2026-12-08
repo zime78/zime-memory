@@ -21,10 +21,10 @@ import { memoryReindexSchema, memoryReindex } from "./memoryReindex.js";
 import { memoryLinkSchema, memoryLink } from "./memoryLink.js";
 import { memorySummarizeSchema, memorySummarize } from "./memorySummarize.js";
 import { memoryBackupSchema, memoryBackup } from "./memoryBackup.js";
-import { memoryObsidianSyncSchema, memoryObsidianSync } from "./memoryObsidianSync.js";
 import { memoryDownloadSchema, memoryDownload } from "./memoryDownload.js";
 import { memoryMigrateSchema, memoryMigrate } from "./memoryMigrate.js";
 import { memoryRestoreSchema, memoryRestore } from "./memoryRestore.js";
+import { memoryHardPurgeSchema, memoryHardPurge } from "./memoryHardPurge.js";
 
 /** MCP 도구 정의 인터페이스 */
 export interface ToolDefinition {
@@ -42,7 +42,7 @@ export const toolRegistry: ToolDefinition[] = [
   {
     name: "memory_save",
     description:
-      "메모리를 벡터 임베딩과 함께 저장한다. 텍스트 내용을 Qdrant에 벡터화하여 저장하며, 카테고리/태그/우선순위로 분류할 수 있다. status로 임시 저장(draft) 가능하고, TTL로 자동 만료를 설정할 수 있다. 저장 시 관련 메모리를 추천한다.",
+      "메모리를 벡터 임베딩과 함께 저장한다. 텍스트 내용을 Qdrant에 벡터화하여 저장하며, 카테고리/태그/우선순위로 분류할 수 있다. status로 임시 저장(draft) 가능하고, TTL로 자동 만료를 설정할 수 있다. 저장 시 관련 메모리를 추천한다. store:\"jira\" 지정 또는 tags에 \"jira\"/\"ITSM-XXXX\" 포함 시 jira-mem-api로 자동 라우팅된다(하이브리드).",
     schema: memorySaveSchema,
     handler: memorySave,
   },
@@ -77,7 +77,7 @@ export const toolRegistry: ToolDefinition[] = [
   {
     name: "memory_update",
     description:
-      "기존 메모리를 수정한다. ID로 메모리를 찾아 내용, 제목, 태그, 카테고리, 우선순위, 출처, 상태(status), TTL을 선택적으로 변경한다. 내용/제목 변경 시 임베딩이 재생성된다. status를 published로 변경하면 expiresAt이 제거된다.",
+      "기존 메모리를 수정한다. ID로 메모리를 찾아 내용, 제목, 태그, 카테고리, 우선순위, 출처, 상태(status), TTL을 선택적으로 변경한다. 내용/제목 변경 시 임베딩이 재생성된다. images/files 의 검색 텍스트는 description이므로 description(images/files 전용)을 바꿔야 검색에 반영된다. status를 published로 변경하면 expiresAt이 제거된다.",
     schema: memoryUpdateSchema,
     handler: memoryUpdate,
   },
@@ -112,7 +112,7 @@ export const toolRegistry: ToolDefinition[] = [
   {
     name: "memory_bulk_delete",
     description:
-      "필터 기반으로 메모리를 일괄 삭제한다. 카테고리/태그/우선순위 중 최소 하나의 필터가 필요하며, 전체 삭제를 방지한다.",
+      "필터 기반으로 메모리를 일괄 영구 삭제한다(soft-delete 아님). 카테고리/태그/우선순위 중 비어 있지 않은 필터가 최소 하나 필요하며(빈 태그 목록·공백 태그는 필터가 아님), 전체 삭제를 방지한다. confirm \"DELETE\" 가 없으면 preview 만 반환하고, 사전 Qdrant 스냅샷이 실패하면 삭제하지 않는다.",
     schema: memoryBulkDeleteSchema,
     handler: memoryBulkDelete,
   },
@@ -145,16 +145,9 @@ export const toolRegistry: ToolDefinition[] = [
     handler: memoryBackup,
   },
   {
-    name: "memory_obsidian_sync",
-    description:
-      "Obsidian vault와 zime-memory 간 양방향 동기화를 수행한다. import/export/bidirectional 방향을 지정할 수 있으며, YAML frontmatter로 메타데이터를 매핑한다.",
-    schema: memoryObsidianSyncSchema,
-    handler: memoryObsidianSync,
-  },
-  {
     name: "memory_download",
     description:
-      "images/files store의 바이너리를 다운로드한다. presigned URL 또는 base64 데이터를 반환한다.",
+      "images/files store의 바이너리를 다운로드한다. presigned URL(urlOnly:true, 1시간 유효) 또는 base64 데이터(urlOnly:false)를 반환한다. 로컬 모드 기본값은 presigned URL이다. 원격 모드(ZIME_REMOTE) CLI는 --url-only를 명시하지 않으면 API 경유 base64 데이터를 받는다 — presigned URL의 호스트가 서버 내부 MinIO 주소라 원격 클라이언트에서는 열리지 않는다. 이 기본 경로는 파일 크기가 ZIME_DOWNLOAD_MAX_BYTES(기본 20MB)를 넘으면 받지 않고 exit 2로 끝난다(--no-url-only 명시 시 상한 미적용).",
     schema: memoryDownloadSchema,
     handler: memoryDownload,
   },
@@ -171,5 +164,12 @@ export const toolRegistry: ToolDefinition[] = [
       'soft-delete된 메모리를 복원하거나, 백업에서 SQLCipher DB를 복원한다. action: "list-deleted"(삭제 항목 목록), "restore-item"(단일 복원), "list-backups"(백업 목록), "restore-sqlcipher"(DB 복원, confirm: "RESTORE" 필수).',
     schema: memoryRestoreSchema,
     handler: memoryRestore,
+  },
+  {
+    name: "memory_hard_purge",
+    description:
+      '메모리 1건을 모든 백엔드(Qdrant + MinIO + SQLCipher)에서 영구 제거한다. confirm: "PURGE" 명시 문자열 필수, 단건 비가역. store ∈ {general, images, files, secrets}, store=secrets는 SQLCipher purge 처리. best-effort 정책으로 단계 실패 시 errors[]에 집계한다. security.md §11 가드 통과 후 호출.',
+    schema: memoryHardPurgeSchema,
+    handler: memoryHardPurge,
   },
 ];

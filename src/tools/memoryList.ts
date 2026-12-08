@@ -7,6 +7,8 @@ import { z } from "zod";
 import { scrollMemories } from "../services/qdrantService.js";
 import type { FilterOptions } from "../services/qdrantService.js";
 import { jsonResponse, errorResponse } from "../utils/response.js";
+import { config } from "../config.js";
+import * as jobQueue from "../services/jobQueue.js";
 
 /** memory_list 도구의 입력 스키마 */
 export const memoryListSchema = z.object({
@@ -32,6 +34,11 @@ export const memoryListSchema = z.object({
   fromDate: z.string().datetime().optional(),
   /** 생성일 종료 범위 (ISO 8601, 선택) */
   toDate: z.string().datetime().optional(),
+  /**
+   * 응답 축소 모드 (토큰 절약).
+   * true 설정 시 각 항목을 {id, title}로 축소한다. 기본 false — 기존 호출자 호환.
+   */
+  compact: z.boolean().default(false),
 });
 
 export type MemoryListInput = z.infer<typeof memoryListSchema>;
@@ -46,16 +53,26 @@ export type MemoryListInput = z.infer<typeof memoryListSchema>;
 export async function memoryList(args: MemoryListInput) {
   // ─── secrets store ───
   if (args.store === "secrets") {
-    const { listSecrets, isSqlcipherReady } = await import("../services/sqlcipherService.js");
-    /* isSqlcipherReady 가드 — 미초기화 시 에러 응답 반환 */
+    const { listSecrets, isSqlcipherReady, initSqlcipher } = await import("../services/sqlcipherService.js");
+    /* CLI 단발 호출에서는 daemon bootstrap init 이 없으므로 lazy-init — memorySave 와 동일 패턴 */
     if (!isSqlcipherReady()) {
-      return errorResponse("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
+      try {
+        await initSqlcipher();
+      } catch {
+        return errorResponse("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
+      }
     }
     const result = listSecrets({
       limit: args.limit,
       offset: args.offset ? parseInt(args.offset) : undefined,
     });
 
+    if (args.compact) {
+      return jsonResponse({
+        count: result.secrets.length,
+        secrets: result.secrets.map((s) => ({ id: s.id, title: s.name })),
+      } as Record<string, unknown>);
+    }
     return jsonResponse({
       store: "secrets",
       count: result.secrets.length,
@@ -121,6 +138,34 @@ export async function memoryList(args: MemoryListInput) {
     const bPinned = b.pinned ? 1 : 0;
     return bPinned - aPinned;
   });
+
+  /* 큐 분기 활성 시 syncStatus 합산. 큐 조회는 N+1 회 발생할 수 있으나
+   * 활성 job 만 조회하므로 비용 무시 가능. */
+  if (config.asyncSync.enabled) {
+    type FormattedItem = (typeof formatted)[number] & { syncStatus?: string };
+    const enriched: FormattedItem[] = await Promise.all(
+      formatted.map(async (m): Promise<FormattedItem> => {
+        let syncStatus: string;
+        try {
+          const job = await jobQueue.queryByMemoryId(String(m.id));
+          syncStatus = job ? "pending" : "skipped";
+        } catch {
+          syncStatus = "skipped";
+        }
+        return { ...m, syncStatus };
+      })
+    );
+    formatted.length = 0;
+    formatted.push(...(enriched as typeof formatted));
+  }
+
+  if (args.compact) {
+    return jsonResponse({
+      count: formatted.length,
+      nextOffset: result.nextOffset ?? null,
+      memories: formatted.map((m) => ({ id: m.id, title: m.title })),
+    } as Record<string, unknown>);
+  }
 
   return jsonResponse({
     count: formatted.length,

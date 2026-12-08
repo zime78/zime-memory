@@ -34,10 +34,14 @@ export type MemoryExportInput = z.infer<typeof memoryExportSchema>;
 export async function memoryExport(args: MemoryExportInput) {
   // secrets store — SQLCipher exportSecrets (값 제외, 메타만 내보낸다)
   if (args.store === "secrets") {
-    const { exportSecrets, isSqlcipherReady } = await import("../services/sqlcipherService.js");
-    /* isSqlcipherReady 가드 — 미초기화 시 에러 응답 반환 */
+    const { exportSecrets, isSqlcipherReady, initSqlcipher } = await import("../services/sqlcipherService.js");
+    /* CLI 단발 호출에서는 daemon bootstrap init 이 없으므로 lazy-init — memorySave 와 동일 패턴 */
     if (!isSqlcipherReady()) {
-      return errorResponse("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
+      try {
+        await initSqlcipher();
+      } catch {
+        return errorResponse("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
+      }
     }
     const result = exportSecrets({ includeValues: false });
     return jsonResponse({

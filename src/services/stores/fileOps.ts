@@ -3,21 +3,43 @@
  * MinIO 바이너리 저장 + Qdrant 메타데이터 이중 쓰기를 담당한다.
  */
 
-import { v4 as uuidv4 } from "uuid";
+import { randomUUID as uuidv4 } from "node:crypto";
 import fs from "fs/promises";
 import path from "path";
-import { generateEmbedding } from "../embeddingService.js";
+import { buildEmbeddingMetadata, generateEmbedding } from "../embeddingService.js";
 import { upsertMemory } from "../qdrantService.js";
 import {
   uploadObject,
   deleteObject as deleteMinioObject,
   resolveBucket,
-  isMinioReady,
 } from "../minioService.js";
 import { config } from "../../config.js";
 import { isOnline, handleNetworkError } from "../connectionMonitor.js";
 import { error as logError } from "../../utils/logger.js";
 import type { MemoryPayload, RouteResult } from "../../types/index.js";
+import { firstContainingRoot, rejectSymlink } from "../../utils/pathGuard.js";
+import { ensureMinioReady } from "../lazyInit.js";
+
+/**
+ * 파일 크기가 설정된 상한(`config.minio.maxFileSize`)을 초과했을 때 throw 되는 전용 에러.
+ * 일반 `Error` 와 구분되는 `name`/`code` 를 가져, 호출자(`api/routes/tools.ts`)가
+ * 문자열 메시지 정규식 매칭 없이 `instanceof` 로 클라이언트 오류(413)와 서버 오류(500)를 분리할 수 있다.
+ */
+export class FileSizeExceededError extends Error {
+  /** 식별 코드 (name 과 별개로 안정적인 매칭 키를 제공) */
+  public readonly code = "file_size_exceeded" as const;
+  /** 실제 업로드 파일 크기 (bytes) */
+  public readonly actualBytes: number;
+  /** 설정된 상한 (bytes) */
+  public readonly limitBytes: number;
+
+  constructor(actualBytes: number, limitBytes: number) {
+    super(`파일 크기(${actualBytes} bytes)가 제한(${limitBytes} bytes)을 초과합니다.`);
+    this.name = "FileSizeExceededError";
+    this.actualBytes = actualBytes;
+    this.limitBytes = limitBytes;
+  }
+}
 
 /**
  * 파일 데이터를 Buffer로 변환한다.
@@ -31,22 +53,28 @@ async function resolveFileData(args: {
   if (args.fileData) {
     buffer = Buffer.from(args.fileData, "base64");
   } else if (args.filePath) {
-    /* 경로 순회(Path Traversal) 방지 — resolve 후 '..' 포함 여부 검증 */
     const resolved = path.resolve(args.filePath);
-    if (resolved.includes("..")) {
-      throw new Error(`허용되지 않은 파일 경로입니다: ${args.filePath}`);
+    /* P2-3: 최종 구성요소가 symlink면 즉시 거부 — 허용 루트 검사 후
+     * 실제 읽기 사이의 link 교체(TOCTOU) 우회까지 차단 (루트 내부 대상 link 포함 strict 거부) */
+    rejectSymlink(resolved, "filePath");
+    const root = firstContainingRoot(config.minio.fileReadRoots, resolved);
+    if (!root) {
+      throw new Error(
+        `허용되지 않은 파일 경로입니다: ${args.filePath}. ` +
+          `허용 루트: ${config.minio.fileReadRoots.map((p) => path.resolve(p)).join(", ")}`
+      );
     }
     buffer = await fs.readFile(resolved);
   } else {
     throw new Error("fileData 또는 filePath 중 하나를 제공해야 합니다.");
   }
 
-  /* H2: 파일 크기 제한 — 메모리 소진 방지 */
-  const maxSize = config.minio.maxFileSize ?? 50 * 1024 * 1024;
-  if (buffer.length > maxSize) {
-    throw new Error(
-      `파일 크기(${buffer.length} bytes)가 제한(${maxSize} bytes)을 초과합니다.`,
-    );
+  /* H2: 파일 크기 제한 — 메모리 소진 방지 (0 또는 음수 = 무제한)
+   * config.minio.maxFileSize 는 zod default 로 항상 number 이므로 `?? 50*1024*1024` 폴백은
+   * 도달 불가능한 코드였다 — 제거(동작 변화 없음). */
+  const maxSize = config.minio.maxFileSize;
+  if (maxSize > 0 && buffer.length > maxSize) {
+    throw new FileSizeExceededError(buffer.length, maxSize);
   }
 
   return buffer;
@@ -90,9 +118,7 @@ export async function saveFile(args: {
     throw new Error("오프라인 모드에서는 파일 저장 작업을 수행할 수 없습니다. SSH 터널 연결을 확인하세요.");
   }
 
-  if (!isMinioReady()) {
-    throw new Error("MinIO가 초기화되지 않았습니다. MINIO_ACCESS_KEY/MINIO_SECRET_KEY 환경변수를 확인하세요.");
-  }
+  await ensureMinioReady();
 
   try {
     const id = uuidv4();
@@ -110,7 +136,7 @@ export async function saveFile(args: {
     });
 
     /* 2. description으로 임베딩 생성 */
-    const vector = await generateEmbedding(args.description);
+    const vector = await generateEmbedding(args.description, "document");
 
     /* 3. Qdrant에 메타데이터 저장 */
     const payload: MemoryPayload = {
@@ -130,6 +156,7 @@ export async function saveFile(args: {
       bucket,
       description: args.description,
       resolution: args.resolution,
+      ...buildEmbeddingMetadata("synced"),
     };
 
     try {

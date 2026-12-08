@@ -1,12 +1,12 @@
 /**
  * 로컬 임베딩 프로바이더
  * @huggingface/transformers를 사용하여 Node.js 프로세스 내에서 직접 임베딩을 생성한다.
- * Ollama 없이 독립적으로 동작하며, 모델은 첫 호출 시 lazy loading된다.
+ * 외부 임베딩 서버 없이 독립적으로 동작하며, 모델은 첫 호출 시 lazy loading된다.
  */
 
 import { config } from "../../config.js";
 import { info, warn, error as logError } from "../../utils/logger.js";
-import type { EmbeddingProvider } from "../embeddingService.js";
+import type { EmbeddingInputType, EmbeddingProvider } from "../embeddingService.js";
 
 /** 로컬 임베딩 모델별 벡터 차원 수 매핑 */
 const localModelDimensions: Record<string, number> = {
@@ -36,7 +36,10 @@ async function getExtractor(): Promise<any> {
     info(`로컬 임베딩 모델 로딩 중: ${modelName} (첫 실행 시 다운로드될 수 있습니다)...`);
 
     try {
-      const { pipeline } = await import("@huggingface/transformers");
+      const { env, pipeline } = await import("@huggingface/transformers");
+      if (process.env.ZIME_EMBEDDING_CACHE_DIR) {
+        env.cacheDir = process.env.ZIME_EMBEDDING_CACHE_DIR;
+      }
       extractorPipeline = await pipeline("feature-extraction", modelName, {
         dtype: "fp32",
       });
@@ -70,7 +73,7 @@ export class LocalProvider implements EmbeddingProvider {
    * @param text - 임베딩할 텍스트
    * @returns 벡터 배열
    */
-  async generateEmbedding(text: string): Promise<number[]> {
+  async generateEmbedding(text: string, _inputType: EmbeddingInputType): Promise<number[]> {
     const extractor = await getExtractor();
     const output = await extractor(text, { pooling: "mean", normalize: true });
     return Array.from(output.data as Float32Array);

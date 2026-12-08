@@ -3,8 +3,8 @@
  * Qdrant 벡터 DB에 일반 메모리를 저장하고 검색한다.
  */
 
-import { v4 as uuidv4 } from "uuid";
-import { generateEmbedding } from "../embeddingService.js";
+import { randomUUID as uuidv4 } from "node:crypto";
+import { buildEmbeddingMetadata, generateEmbedding, type EmbeddingMetadata } from "../embeddingService.js";
 import {
   upsertMemory,
   searchMemories,
@@ -17,7 +17,10 @@ import {
 } from "../minioService.js";
 import { isOnline, handleNetworkError } from "../connectionMonitor.js";
 import { config } from "../../config.js";
+import { error as logError } from "../../utils/logger.js";
 import type { MemoryPayload, MemoryStore, RouteResult } from "../../types/index.js";
+import { syncUpsert } from "../typesenseSync.js";
+import { isTypesenseEnabled } from "../typesenseService.js";
 
 /** general store 저장 — 기존 Qdrant 동작 */
 export async function saveGeneral(args: {
@@ -36,6 +39,8 @@ export async function saveGeneral(args: {
   relatedIds?: string[];
   /** 사전 계산된 임베딩 벡터 (제공 시 재생성 생략) */
   precomputedVector?: number[];
+  /** precomputedVector에 대응하는 임베딩 메타데이터 */
+  embeddingMetadata?: EmbeddingMetadata;
 }): Promise<RouteResult> {
   /* 오프라인 시 쓰기 차단 */
   if (config.cache.enabled && !isOnline()) {
@@ -47,7 +52,10 @@ export async function saveGeneral(args: {
     const now = new Date().toISOString();
     /* CRITICAL fix: 호출자가 벡터를 제공하면 재생성하지 않는다 */
     const vector = args.precomputedVector ??
-      await generateEmbedding(args.title ? `${args.title}\n\n${args.content}` : args.content);
+      await generateEmbedding(
+        args.title ? `${args.title}\n\n${args.content}` : args.content,
+        "document",
+      );
 
     const payload: MemoryPayload = {
       content: args.content,
@@ -65,9 +73,18 @@ export async function saveGeneral(args: {
       createdAt: now,
       updatedAt: now,
       store: "general",
+      ...(args.embeddingMetadata ?? buildEmbeddingMetadata("synced")),
     };
 
     await upsertMemory(id, vector, payload);
+
+    /* Typesense 동기화 — 저장 (fire-and-forget) */
+    if (isTypesenseEnabled()) {
+      syncUpsert(id, payload as unknown as Record<string, unknown>).catch(
+        (err) => logError(`Typesense sync upsert 실패: ${err}`),
+      );
+    }
+
     return { id, store: "general" };
   } catch (err) {
     handleNetworkError(err, "저장");
@@ -99,7 +116,7 @@ export async function searchQdrant(args: {
     return getCachedList(args.store, args.limit).map((r) => ({ ...r, score: 0, payload: r.payload ?? null }));
   }
 
-  const vector = await generateEmbedding(args.query);
+  const vector = await generateEmbedding(args.query, "query");
 
   /* store 필터 추가 — general 포함 모든 store에 필터 적용 (C5 fix) */
   const filters: FilterOptions = { ...args.filterOptions };

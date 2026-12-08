@@ -1,0 +1,10 @@
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/
+!src/**
+!scripts/
+!scripts/preload-model.mjs
+!scripts/start-public-stack.mjs
+!scripts/start-public-worker.sh

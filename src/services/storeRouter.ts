@@ -4,7 +4,7 @@
  * 개별 store 연산은 stores/ 하위 파일에 위임한다.
  */
 
-import { generateEmbedding } from "./embeddingService.js";
+import { buildEmbeddingMetadata, generateEmbedding } from "./embeddingService.js";
 import {
   searchMemories,
   deleteMemory,
@@ -15,7 +15,6 @@ import {
 } from "./qdrantService.js";
 import type { FilterOptions } from "./qdrantService.js";
 import {
-  deleteObject as deleteMinioObject,
   getPresignedUrl,
   resolveBucket,
   getBucketUsage,
@@ -40,6 +39,16 @@ import {
 import { config } from "../config.js";
 import { info, error as logError } from "../utils/logger.js";
 import type { MemoryPayload, MemoryStore, RouteResult } from "../types/index.js";
+import { syncUpsert, syncDelete } from "./typesenseSync.js";
+import { isTypesenseEnabled } from "./typesenseService.js";
+import { isJiraMemEnabled, searchJiraMem } from "./jiraMemService.js";
+import {
+  isVaultwardenEnabled,
+  syncSecret,
+  deleteVaultwardenCipher,
+} from "./vaultwardenSync.js";
+import { assertStoreMatches } from "../utils/storeGuard.js";
+import { ensureMinioReady, ensureSqlcipherReady } from "./lazyInit.js";
 
 /** store 라우팅 결과의 공통 형태 — 하위 호환을 위해 re-export */
 export type { RouteResult } from "../types/index.js";
@@ -56,12 +65,17 @@ export { saveSecretEntry } from "./stores/secretOps.js";
 // Search
 // ─────────────────────────────────────────────
 
-/** 크로스 스토어 검색 — Qdrant + SQLCipher 병렬 */
+/**
+ * 크로스 스토어 검색 — Qdrant + SQLCipher 병렬 (+ jira-mem federated, includeJira 가 false 가 아닐 때).
+ * includeJira 를 생략하면 기존처럼 jira-mem 을 병합한다(다른 호출자 동작 불변).
+ */
 export async function searchAll(args: {
   query: string;
   limit: number;
   filterOptions?: FilterOptions;
   scoreThreshold?: number;
+  /** false 면 jira-mem 을 호출하지 않는다 (생략·true 는 기존 동작) */
+  includeJira?: boolean;
 }): Promise<
   Array<{
     id: string | number;
@@ -83,7 +97,7 @@ export async function searchAll(args: {
   /* Qdrant(general+images+files) + SQLCipher(secrets) 병렬 실행 */
   const [qdrantResults, secretResults] = await Promise.all([
     (async () => {
-      const vector = await generateEmbedding(args.query);
+      const vector = await generateEmbedding(args.query, "query");
       /* store 필터 없이 모든 Qdrant 데이터 검색 */
       const results = await searchMemories(
         vector,
@@ -152,15 +166,107 @@ export async function searchAll(args: {
     })(),
   ]);
 
-  /* score 기준 병합 (벡터 결과 우선, keyword 결과 뒤에) */
-  const merged = [...qdrantResults, ...secretResults];
+  /* Typesense 키워드 검색 병렬 실행 (하이브리드) */
+  let typesenseResults: Array<{
+    id: string | number;
+    score: number | null;
+    store: string;
+    matchType: "keyword";
+    payload?: Record<string, unknown> | null;
+  }> = [];
+  if (isTypesenseEnabled()) {
+    try {
+      const { searchDocuments } = await import("./typesenseService.js");
+      const tsResults = await searchDocuments(
+        args.query,
+        args.limit,
+        args.filterOptions as Record<string, unknown> | undefined,
+      );
+      typesenseResults = tsResults.map((t) => ({
+        id: t.id,
+        score: t.score,
+        store: t.store,
+        matchType: "keyword" as const,
+        payload: {
+          title: t.title,
+          content: t.content,
+          category: t.category,
+          tags: t.tags,
+          priority: t.priority,
+          pinned: t.pinned,
+          store: t.store,
+        },
+      }));
+    } catch { /* Typesense 실패 시 무시 */ }
+  }
+
+  /* jira-mem federated 검색 (옵션) — 실패/타임아웃 시 빈 배열로 graceful degrade */
+  let jiraResults: Array<{
+    id: string | number;
+    score: number | null;
+    store: string;
+    matchType: "vector";
+    payload?: Record<string, unknown> | null;
+  }> = [];
+  if (args.includeJira !== false && isJiraMemEnabled()) {
+    try {
+      jiraResults = await searchJiraMem(args.query, args.limit, args.filterOptions);
+    } catch {
+      /* jira-mem 실패 시 무시 — 운영 검색 보호 */
+    }
+  }
+
+  /* score 기준 병합 — Qdrant + Typesense + jira-mem + Secrets, ID 중복 제거 */
+  type MergedResult = {
+    id: string | number;
+    score: number | null;
+    store: string;
+    matchType: "vector" | "keyword" | "cache";
+    payload?: Record<string, unknown> | null;
+    presignedUrl?: string;
+    _fromCache?: boolean;
+  };
+  /* dedup 키는 복합키(`store:id`)를 사용한다.
+     - jira(store="jira")와 운영(general/images/files/secrets)은 서로 다른 도메인이므로
+       id 동일성만으로 dedup 할 이유가 없다. 단일 id 키였을 때는 UUID 충돌(확률~0) 시
+       jira 결과가 조용히 드롭되는 설계 취약점이 있었다. 복합키로 도메인을 분리해 제거한다.
+     - 운영 내부(qdrant/typesense/secrets)는 모두 동일 store 표기(general 등)를 공유하므로
+       복합키여도 기존 단일-id dedup 과 동일하게 동작한다(동등성 무회귀).
+     - 현재 운영 memories 엔 jira 데이터가 없어 실동작 변화는 없다 — 미래 안전장치. */
+  const mergedMap = new Map<string, MergedResult>();
+  const mergeKey = (store: string, id: string | number): string => `${store}:${id}`;
+  for (const r of qdrantResults) {
+    mergedMap.set(mergeKey(r.store, r.id), r);
+  }
+  for (const t of typesenseResults) {
+    const key = mergeKey(t.store, t.id);
+    if (!mergedMap.has(key)) {
+      mergedMap.set(key, { ...t, presignedUrl: undefined });
+    }
+  }
+  for (const j of jiraResults) {
+    /* jira score 는 jira-mem 의 raw cosine, 운영(qdrant)은 hybrid(vector0.6+keyword0.4).
+       동일 bge-m3 임베딩이라 근사 비교가 가능하다는 전제로 단순 score 정렬에 섞는다.
+       (C2 동등성 Jaccard@10 0.994 확인 — 급격한 정규화 변경 금지. 향후 RRF 검토.) */
+    const key = mergeKey(j.store, j.id);
+    if (!mergedMap.has(key)) {
+      mergedMap.set(key, { ...j, presignedUrl: undefined });
+    }
+  }
+  for (const s of secretResults) {
+    mergedMap.set(mergeKey(s.store, s.id), s);
+  }
+
+  const merged = Array.from(mergedMap.values());
   merged.sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
 
   const results = merged.slice(0, args.limit);
 
-  /* 온라인 + 캐시 활성 → 결과를 캐시에 저장 (secrets 제외 — 암호화 없는 cache.db에 민감 메타데이터 저장 방지) */
+  /* 온라인 + 캐시 활성 → 결과를 캐시에 저장
+     - secrets 제외: 암호화 없는 cache.db에 민감 메타데이터 저장 방지
+     - jira 제외: jira-mem 부분/stale 결과가 오프라인 캐시로 served 되는 오염 방지 */
   if (config.cache.enabled) {
-    const cacheable = results.filter((r) => r.store !== "secrets");
+    const cacheable = results.filter((r) => r.store !== "secrets" && r.store !== "jira");
     cacheSearchResults(args.query, cacheable);
     for (const r of cacheable) {
       if (r.payload && r.id) {
@@ -207,6 +313,7 @@ export async function getByStore(
   /* general/images/files — Qdrant 조회 */
   const result = await getMemoryById(id);
   if (!result) return { found: false, store };
+  assertStoreMatches(result.payload as Record<string, unknown> | null | undefined, store);
 
   let presignedUrl: string | undefined;
   const payload = result.payload as Record<string, unknown> | undefined;
@@ -241,7 +348,16 @@ export async function getByStore(
 // Delete
 // ─────────────────────────────────────────────
 
-/** store별 삭제. images/files는 MinIO + Qdrant 동시 삭제 */
+/**
+ * store별 삭제 (general/images/files 는 Qdrant soft-delete — deletedAt 만 설정).
+ * D2: images/files 의 MinIO 객체는 지우지 않는다 — soft-delete 는 restore-item 으로 되돌릴 수 있어야 하므로
+ * 객체는 영구 삭제 경로(hard-purge·보존 기간 purge·bulk-delete)에서만 지운다.
+ *
+ * @param store - 대상 store
+ * @param id - 메모리 UUID
+ * @returns 대상이 있었으면 true
+ * @throws StoreMismatchError 요청 store 와 실제 store 가 다르면
+ */
 export async function deleteByStore(
   store: MemoryStore,
   id: string,
@@ -252,32 +368,31 @@ export async function deleteByStore(
   }
 
   if (store === "secrets") {
-    /* isSqlcipherReady 가드 — 미초기화 시 에러 throw */
-    if (!isSqlcipherReady()) {
-      throw new Error("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
+    await ensureSqlcipherReady();
+    // 삭제 전 이름 조회 (Vaultwarden cipher 검색용)
+    const secret = getSecret(id);
+    const deleted = deleteSecret(id);
+    // Vaultwarden 동기화 — 삭제 (fire-and-forget)
+    if (deleted && isVaultwardenEnabled() && secret) {
+      deleteVaultwardenCipher(secret.name)
+        .catch((err) => logError("[VAULTWARDEN] 삭제 동기화 실패:", err));
     }
-    return deleteSecret(id);
+    return deleted;
   }
 
-  if (store === "images" || store === "files") {
-    /* Qdrant에서 메타데이터 조회 후 MinIO 오브젝트도 삭제 */
+  if (store === "general" || store === "images" || store === "files") {
     const existing = await getMemoryById(id);
-    if (existing?.payload) {
-      const payload = existing.payload as Record<string, unknown>;
-      if (payload.objectKey && payload.bucket) {
-        try {
-          await deleteMinioObject(
-            payload.bucket as string,
-            payload.objectKey as string,
-          );
-        } catch (err) {
-          logError(`MinIO 오브젝트 삭제 실패 (Object Lock일 수 있음): ${err}`);
-        }
-      }
-    }
+    if (!existing) return false;
+    assertStoreMatches(existing.payload as Record<string, unknown> | null | undefined, store);
+
+    await deleteMemory(id);
   }
 
-  await deleteMemory(id);
+  /* Typesense 동기화 — 삭제 (fire-and-forget) */
+  if (isTypesenseEnabled()) {
+    syncDelete(id).catch((err) => logError(`Typesense sync delete 실패: ${err}`));
+  }
+
   return true;
 }
 
@@ -297,11 +412,8 @@ export async function updateByStore(
   }
 
   if (store === "secrets") {
-    /* isSqlcipherReady 가드 — 미초기화 시 에러 throw */
-    if (!isSqlcipherReady()) {
-      throw new Error("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
-    }
-    return updateSecret({
+    await ensureSqlcipherReady();
+    const result = updateSecret({
       id,
       name: updates.name as string | undefined,
       value: updates.value as string | undefined,
@@ -311,11 +423,28 @@ export async function updateByStore(
       notes: updates.notes as string | undefined,
       expiresAt: updates.expiresAt as string | undefined,
     });
+    // Vaultwarden 동기화 — 수정 (가용 시에만, fire-and-forget)
+    if (result && isVaultwardenEnabled()) {
+      const updated = getSecret(id);
+      if (updated) {
+        syncSecret({
+          id: updated.id,
+          name: updated.name,
+          value: updated.value,
+          secretType: updated.secretType,
+          service: updated.service,
+          tags: updated.tags,
+          notes: updated.notes,
+        }).catch((err) => logError("[VAULTWARDEN] 수정 동기화 실패:", err));
+      }
+    }
+    return result;
   }
 
   /* general/images/files — Qdrant 업데이트 */
   const existing = await getMemoryById(id, true);
   if (!existing) return false;
+  assertStoreMatches(existing.payload as Record<string, unknown> | null | undefined, store);
 
   const payload = { ...(existing.payload as Record<string, unknown>) } as unknown as MemoryPayload;
   const now = new Date().toISOString();
@@ -330,6 +459,7 @@ export async function updateByStore(
 
   /* description 또는 content 변경 시 재임베딩 */
   let vector = existing.vector as number[] | undefined;
+  let regeneratedEmbedding = false;
   if (updates.content || updates.description || updates.title) {
     const embeddingText =
       store === "images" || store === "files"
@@ -337,15 +467,27 @@ export async function updateByStore(
         : payload.title
           ? `${payload.title}\n\n${payload.content}`
           : payload.content;
-    vector = await generateEmbedding(embeddingText);
+    vector = await generateEmbedding(embeddingText, "document");
+    regeneratedEmbedding = true;
   }
 
   if (!vector) {
     /* 벡터가 없으면 업데이트 불가 — 에러 처리 */
     throw new Error(`메모리 ${id}의 벡터를 찾을 수 없습니다. 재인덱싱이 필요할 수 있습니다.`);
   }
+  if (regeneratedEmbedding) {
+    Object.assign(payload, buildEmbeddingMetadata("synced"));
+  }
 
   await upsertMemory(id, vector, payload);
+
+  /* Typesense 동기화 — 수정 (fire-and-forget) */
+  if (isTypesenseEnabled()) {
+    syncUpsert(id, payload as unknown as Record<string, unknown>).catch(
+      (err) => logError(`Typesense sync upsert 실패: ${err}`),
+    );
+  }
+
   return true;
 }
 
@@ -362,6 +504,10 @@ export async function getUnifiedStats(): Promise<{
   totalPoints: number;
 }> {
   const qdrantInfo = await getCollectionInfo();
+
+  /* API 재기동 직후 첫 stats 호출에서도 실제 store 수치를 반환하도록 lazy-init 한다.
+   * 미설정 store는 allSettled로 격리해 기존의 부분 통계 반환 계약을 유지한다. */
+  await Promise.allSettled([ensureMinioReady(), ensureSqlcipherReady()]);
 
   /* MinIO/SQLCipher 미초기화 시 기본값 반환 — 서버 크래시 방지 */
   const defaultUsage = { objectCount: 0, totalSize: 0 };
