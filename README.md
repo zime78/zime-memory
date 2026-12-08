@@ -2,9 +2,9 @@
 
 **AI 도구를 바꿔도 작업 기록은 이어집니다.**
 
-Claude Code에서 정한 프로젝트 규칙을 Codex에서 다시 설명해야 할 때가 있죠. zime-memory는 내가 저장한 결정과 참고 메모를 여러 AI 도구에서 다시 찾을 수 있게 해 주는 오픈소스 도구입니다. 내 컴퓨터에서 Docker로 실행하고, 평소 쓰는 AI 도구에 저장이나 검색을 부탁할 수 있습니다.
+zime-memory는 여러 AI 모델과 도구에서 작업 기록을 이어 쓰는 오픈소스 개인 메모리입니다. 내 컴퓨터나 개인 서버에 Docker로 설치하고 일반 메모, 이미지, 파일, 암호를 용도에 맞게 저장할 수 있습니다.
 
-[공개 릴리스 v4.1.1](https://github.com/zime78/zime-memory/releases/tag/v4.1.1) · [별도 서버에 설치](#별도-서버-설치)
+[공개 릴리스 v4.2.0](https://github.com/zime78/zime-memory/releases/tag/v4.2.0) · [별도 서버에 설치](#별도-서버-설치)
 
 ## 시작하기
 
@@ -33,13 +33,13 @@ export ZIME_MEMORY_CLI="$PWD/zime-memory"
 
 ### 여러 에이전트에서 같이 쓰기
 
-Claude Code와 Codex를 시작하기 전에 각 터미널에서 같은 메모리 연결 설정을 사용하세요. 로컬 설치 후 새 터미널을 열었다면 `export ZIME_MEMORY_CLI="$HOME/zime-memory-v4/zime-memory"`를 실행합니다. 설치 위치를 바꿨다면 경로도 맞추세요. 별도 서버를 쓴다면 [클라이언트 연결 설정](#클라이언트-설치와-서버-연결)을 각 터미널에 적용하세요.
+Claude Code나 Codex처럼 셸 명령을 실행할 수 있는 AI 도구를 골라 보세요. 저장할 도구와 검색할 도구에 같은 메모리 연결 설정을 사용하세요. 로컬 설치 후 새 터미널을 열었다면 `export ZIME_MEMORY_CLI="$HOME/zime-memory-v4/zime-memory"`를 실행합니다. 설치 위치를 바꿨다면 경로도 맞추세요. 별도 서버를 쓴다면 [클라이언트 연결 설정](#클라이언트-설치와-서버-연결)을 각 터미널에 적용하세요.
 
-**1. Claude Code에 프로젝트 결정 저장을 부탁합니다.**
+**1. 평소 쓰는 AI 도구에 프로젝트 결정 저장을 부탁합니다.**
 
 > ZIME_MEMORY_CLI를 써서 “For CSV exports, use UTF-8 so accented characters display correctly.”를 프로젝트 메모로 저장해 줘. `--compact --wait-sync`를 사용하고 `reembedStatus`가 `synced`인지 확인해 줘.
 
-**2. Codex에서 같은 결정을 다른 문장으로 찾아봅니다.**
+**2. 다른 AI 도구에서 같은 결정을 다른 문장으로 찾아봅니다.**
 
 > ZIME_MEMORY_CLI로 “What encoding should the spreadsheet export use for accented text?”를 검색해 줘.
 
@@ -66,6 +66,29 @@ Claude Code와 Codex를 시작하기 전에 각 터미널에서 같은 메모리
 삭제가 필요하면 같은 ID로 `"$ZIME_MEMORY_CLI" --json delete MEMORY_ID`를 실행합니다.
 
 </details>
+
+## 이미지·파일·암호 저장
+
+첨부 파일은 이미지(`images`)와 파일(`files`)로 나뉩니다. 원본은 데이터 볼륨에 저장하고, 입력한 설명으로 검색합니다. 아래는 작업 컴퓨터에서 `example.txt`를 저장하는 예시입니다.
+
+```sh
+{
+  printf '{"fileData":"'
+  openssl base64 -A -in ./example.txt
+  printf '"}\n'
+} | "$ZIME_MEMORY_CLI" --json save --input - --store files \
+  --original-name example.txt --mime-type text/plain \
+  --description "프로젝트 설정과 빌드 명령을 정리한 메모"
+```
+
+이미지는 `--store images`와 원본에 맞는 MIME 타입을 지정합니다. 검색할 때도 해당 저장소를 지정하세요. 검색 결과의 ID로 `download`를 실행하면 결과의 `data`에 base64 원본이 들어 있습니다. 기본 원격 CLI 다운로드는 원본 크기가 20 MiB를 넘으면 중단합니다.
+
+```sh
+"$ZIME_MEMORY_CLI" --json search --store files --query "빌드 명령"
+"$ZIME_MEMORY_CLI" --json download MEMORY_ID --store files
+```
+
+암호와 토큰은 `secrets` 저장소에 별도로 저장합니다. 저장에 필요한 `name`, `value`, `secretType`은 `--input -`로 JSON을 전달할 수 있습니다. `get --store secrets`는 비밀값을 반환하므로 터미널 출력과 로그를 공유할 때 주의하세요. 공통 에이전트 스킬은 일반 메모를 사용하는 용도입니다.
 
 ## 막혔을 때
 
@@ -140,6 +163,15 @@ export ZIME_MEMORY_CLI="$HOME/zime-memory-client/dist/cli/main.js"
 
 ## 서버 구성
 
+공개판은 한 번 설치하면 Docker 컨테이너 1개와 데이터 볼륨 1개에서 다음 저장소를 함께 사용합니다.
+
+| 유형 | 저장 위치 |
+| --- | --- |
+| 일반 메모 (`general`) | Qdrant에 본문과 검색 벡터를 저장합니다. |
+| 이미지 (`images`) | 원본은 볼륨의 이미지 디렉터리, 설명과 검색 벡터는 Qdrant에 저장합니다. |
+| 파일 (`files`) | 원본은 볼륨의 파일 디렉터리, 설명과 검색 벡터는 Qdrant에 저장합니다. |
+| 암호 (`secrets`) | SQLCipher 암호화 DB에 별도로 저장합니다. |
+
 <details>
 <summary>Docker 구성도와 볼륨 보기</summary>
 
@@ -153,7 +185,11 @@ flowchart TB
         Queue[("SQLite 작업 큐")]
         Worker["임베딩 워커"]
         Qdrant[("Qdrant · 127.0.0.1:6333")]
-        API -->|"메모 저장·검색"| Qdrant
+        Objects[("이미지·파일 원본")]
+        Secrets[("SQLCipher · 암호")]
+        API -->|"메모·첨부 설명 저장과 검색"| Qdrant
+        API -->|"원본 저장과 다운로드"| Objects
+        API -->|"암호 저장과 조회"| Secrets
         API -->|"재임베딩 작업 등록"| Queue
         Queue -->|"대기 작업 가져오기"| Worker
         Worker -->|"벡터와 상태 갱신"| Qdrant
@@ -161,7 +197,7 @@ flowchart TB
     Host --> API
 ```
 
-[서버 시작 스크립트](scripts/start-public-stack.mjs)가 Qdrant, 워커, API 순서로 준비 상태를 확인하며 띄웁니다. 메모 저장소와 작업 큐, 기본 로컬 임베딩 모델 캐시는 [Docker 볼륨](compose.yaml) `memory_data`를 공유합니다.
+[서버 시작 스크립트](scripts/start-public-stack.mjs)가 Qdrant, 워커, API 순서로 준비 상태를 확인하며 띄웁니다. 메모, 첨부 원본, 암호 DB, 작업 큐, 기본 로컬 임베딩 모델 캐시는 [Docker 볼륨](compose.yaml) `memory_data`를 공유합니다.
 
 </details>
 
@@ -257,6 +293,7 @@ zime-memory/
 ```text
 /app/data/
 ├── qdrant/              # 텍스트 메모와 벡터
+├── objects/             # 원본 이미지와 원본 파일을 별도 디렉터리에 저장
 ├── queue/               # jobs.sqlite와 워커 상태
 ├── models/              # 로컬 임베딩 모델 캐시
 ├── qdrant-snapshots/    # Qdrant 스냅샷
@@ -288,7 +325,7 @@ Docker를 실행하는 컴퓨터의 설치 폴더에서 서버 상태를 확인�
 ./zime-memory down
 ```
 
-메모, 워커 큐, 다운로드한 모델은 Docker 볼륨 하나에 보관하며 `down` 뒤에도 남습니다. 서버를 옮길 때 `.zime-memory.env`와 볼륨을 함께 보관하세요.
+메모, 이미지·파일 원본, 암호 DB, 워커 큐와 모델은 Docker 볼륨에 보관하며 `down` 뒤에도 남습니다. 전체 데이터를 옮기거나 백업할 때는 먼저 서비스를 멈추고 `.zime-memory.env`와 볼륨을 함께 보관하세요.
 
 텍스트 메모의 Qdrant 스냅샷은 `./zime-memory cli backup`으로 만듭니다. 기본 설치에서 이 백업은 수동으로 실행합니다.
 
@@ -296,9 +333,8 @@ Docker를 실행하는 컴퓨터의 설치 폴더에서 서버 상태를 확인�
 
 ## 버전 안내
 
-- **현재 버전 4.1.1**은 CLI가 REST API에 연결하고 워커 프로세스가 임베딩을 처리합니다.
-- [기존 2.1.0](https://github.com/zime78/zime-memory/tree/2958726a8ef080592e8387fb126193e95fdd3bdd)은 Claude Code용 MCP 서버입니다. 새 설치는 별도 폴더에서 시작하세요. 기존 메모를 옮기기 전에는 데이터 사본에서 검증하세요.
+- **현재 버전 4.2.0**은 공개 Docker 설치에 이미지와 파일 원본 저장을 포함합니다. 업데이트할 때는 설치 폴더에서 소스를 갱신한 뒤 `./zime-memory up`을 실행하세요. 기존 `.zime-memory.env`와 데이터 볼륨을 유지합니다.
 
-공개 Docker 구성은 한 사람이 여러 에이전트와 텍스트 메모를 공유하는 용도입니다.
+[변경 이력](CHANGELOG.md)
 
 [MIT 라이선스](LICENSE) · [개발 및 테스트](CONTRIBUTING.md)

@@ -290,7 +290,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
   info("[DAEMON] Qdrant 컬렉션 초기화 중...");
   await ensureCollection();
 
-  if (config.minio.accessKey && config.minio.secretKey) {
+  if (config.minio.localObjectDir || (config.minio.accessKey && config.minio.secretKey)) {
     try {
       await initMinio();
       info("MinIO 초기화 완료");

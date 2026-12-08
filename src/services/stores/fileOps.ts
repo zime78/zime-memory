@@ -1,6 +1,6 @@
 /**
  * images/files store 연산
- * MinIO 바이너리 저장 + Qdrant 메타데이터 이중 쓰기를 담당한다.
+ * 원본은 오브젝트 저장소에 저장하고 설명과 메타데이터는 Qdrant에 기록한다.
  */
 
 import { randomUUID as uuidv4 } from "node:crypto";
@@ -128,15 +128,15 @@ export async function saveFile(args: {
     const bucket = resolveBucket(args.store);
     const buffer = await resolveFileData(args);
 
-    /* 1. MinIO에 바이너리 업로드 */
+    /* 임베딩에 실패했을 때 연결되지 않은 원본이 남지 않도록 먼저 계산한다. */
+    const vector = await generateEmbedding(args.description, "document");
+
+    /* 원본을 저장하고 Qdrant에 메타데이터를 기록한다. */
     const { etag, size } = await uploadObject(bucket, objectKey, buffer, {
       mimeType: args.mimeType,
       originalName: args.originalName || `file${ext}`,
       memoryId: id,
     });
-
-    /* 2. description으로 임베딩 생성 */
-    const vector = await generateEmbedding(args.description, "document");
 
     /* 3. Qdrant에 메타데이터 저장 */
     const payload: MemoryPayload = {

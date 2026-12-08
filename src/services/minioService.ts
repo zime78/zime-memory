@@ -1,5 +1,5 @@
 /**
- * MinIO 오브젝트 스토리지 서비스
+ * 이미지/파일 오브젝트 스토리지 서비스
  * 이미지/파일 바이너리의 업로드, 다운로드, 삭제, 목록 조회를 담당한다.
  * S3 호환 API를 사용하며, Object Lock으로 삭제 방지를 지원한다.
  */
@@ -7,9 +7,11 @@
 import type { Client as MinioClient } from "minio";
 import { config } from "../config.js";
 import { info, error as logError } from "../utils/logger.js";
+import { LocalObjectStorage } from "./localObjectStorage.js";
 
 /** MinIO 클라이언트 싱글턴 인스턴스 */
 let _client: MinioClient;
+let localStorage: LocalObjectStorage | undefined;
 
 /**
  * MinIO 클라이언트 인스턴스를 반환한다. 미초기화 시 에러를 throw한다.
@@ -19,9 +21,9 @@ export function getMinioClient(): MinioClient {
   return _client;
 }
 
-/** MinIO 클라이언트가 초기화되었는지 확인한다 */
+/** 활성 오브젝트 저장소가 초기화되었는지 확인한다 */
 export function isMinioReady(): boolean {
-  return _client != null;
+  return localStorage !== undefined || _client != null;
 }
 
 /**
@@ -29,10 +31,17 @@ export function isMinioReady(): boolean {
  * 서버 시작 시 한 번 호출된다.
  */
 export async function initMinio(): Promise<void> {
+  if (config.minio.localObjectDir) {
+    const storage = new LocalObjectStorage(config.minio.localObjectDir);
+    await storage.initialize([resolveBucket("images"), resolveBucket("files")]);
+    localStorage = storage;
+    return;
+  }
+
   /* C2: 크레덴셜 미설정 시 명확한 에러 — 하드코딩 기본값 사용 방지 */
   if (!config.minio.accessKey || !config.minio.secretKey) {
     throw new Error(
-      "images/files store를 사용하려면 MINIO_ACCESS_KEY와 MINIO_SECRET_KEY 환경변수를 설정하세요.",
+      "외부 MinIO를 사용하려면 MINIO_ACCESS_KEY와 MINIO_SECRET_KEY 환경변수를 설정하세요.",
     );
   }
 
@@ -121,6 +130,7 @@ export async function uploadObject(
     memoryId: string;
   },
 ): Promise<{ etag: string; size: number }> {
+  if (localStorage) return localStorage.put(bucket, objectKey, data, metadata.mimeType);
   const result = await getMinioClient().putObject(bucket, objectKey, data, data.length, {
     "Content-Type": metadata.mimeType,
     "x-amz-meta-original-name": metadata.originalName,
@@ -146,6 +156,7 @@ export async function downloadObject(
   bucket: string,
   objectKey: string,
 ): Promise<Buffer> {
+  if (localStorage) return localStorage.read(bucket, objectKey);
   const stream = await getMinioClient().getObject(bucket, objectKey);
   const chunks: Buffer[] = [];
 
@@ -166,6 +177,7 @@ export async function deleteObject(
   bucket: string,
   objectKey: string,
 ): Promise<void> {
+  if (localStorage) return localStorage.remove(bucket, objectKey);
   await getMinioClient().removeObject(bucket, objectKey);
   info(`MinIO 삭제 완료: ${bucket}/${objectKey}`);
 }
@@ -234,6 +246,7 @@ export async function listObjects(
   prefix?: string,
   limit: number = 100,
 ): Promise<ObjectListItem[]> {
+  if (localStorage) return localStorage.list(bucket, prefix, limit);
   return new Promise((resolve, reject) => {
     const items: ObjectListItem[] = [];
     const stream = getMinioClient().listObjectsV2(bucket, prefix || "", true);
@@ -269,7 +282,8 @@ export async function getPresignedUrl(
   bucket: string,
   objectKey: string,
   expirySeconds?: number,
-): Promise<string> {
+): Promise<string | undefined> {
+  if (localStorage) return undefined;
   const expiry = expirySeconds ?? config.minio.presignedExpiry;
   return getMinioClient().presignedGetObject(bucket, objectKey, expiry);
 }
@@ -292,6 +306,7 @@ export async function statObject(
   bucket: string,
   objectKey: string,
 ): Promise<ObjectStat> {
+  if (localStorage) return localStorage.stat(bucket, objectKey);
   const stat = await getMinioClient().statObject(bucket, objectKey);
   return {
     size: stat.size,
@@ -314,6 +329,13 @@ export interface BucketUsage {
  * @returns 오브젝트 수와 총 크기
  */
 export async function getBucketUsage(bucket: string): Promise<BucketUsage> {
+  if (localStorage) {
+    const objects = await localStorage.list(bucket);
+    return {
+      objectCount: objects.length,
+      totalSize: objects.reduce((bytes, entry) => bytes + entry.size, 0),
+    };
+  }
   return new Promise((resolve, reject) => {
     let objectCount = 0;
     let totalSize = 0;
@@ -337,6 +359,10 @@ export async function checkMinioHealth(): Promise<{
   message: string;
 }> {
   try {
+    if (config.minio.localObjectDir) {
+      await initMinio();
+      return { ok: true, message: "로컬 파일 저장소 연결 정상" };
+    }
     await getMinioClient().listBuckets();
     return { ok: true, message: "MinIO 연결 정상" };
   } catch (err) {

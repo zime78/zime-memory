@@ -528,12 +528,16 @@ export async function getUnifiedStats(): Promise<{
     }
   }
 
+  const generalCount = config.minio.localObjectDir
+    ? await countByFilter({ store: "general" })
+    : qdrantInfo.pointsCount;
+
   return {
-    general: { pointsCount: qdrantInfo.pointsCount, status: qdrantInfo.status },
+    general: { pointsCount: generalCount, status: qdrantInfo.status },
     images: imagesUsage,
     files: filesUsage,
     secrets: secretsCount,
     totalPoints:
-      qdrantInfo.pointsCount + imagesUsage.objectCount + filesUsage.objectCount + secretsCount.total,
+      generalCount + imagesUsage.objectCount + filesUsage.objectCount + secretsCount.total,
   };
 }
