@@ -4,7 +4,7 @@
  * S3 호환 API를 사용하며, Object Lock으로 삭제 방지를 지원한다.
  */
 
-import { Client as MinioClient } from "minio";
+import type { Client as MinioClient } from "minio";
 import { config } from "../config.js";
 import { info, error as logError } from "../utils/logger.js";
 
@@ -36,7 +36,14 @@ export async function initMinio(): Promise<void> {
     );
   }
 
-  _client = new MinioClient({
+  const { Client } = await import("minio").catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ERR_MODULE_NOT_FOUND") {
+      throw new Error("이 런타임에는 이미지·파일 저장용 MinIO SDK가 설치되어 있지 않습니다.", { cause: err });
+    }
+    throw err;
+  });
+
+  _client = new Client({
     endPoint: config.minio.endPoint,
     port: config.minio.port,
     useSSL: config.minio.useSSL,
@@ -161,6 +168,50 @@ export async function deleteObject(
 ): Promise<void> {
   await getMinioClient().removeObject(bucket, objectKey);
   info(`MinIO 삭제 완료: ${bucket}/${objectKey}`);
+}
+
+/**
+ * 영구 삭제한 images/files 메모리 payload 들의 MinIO 오브젝트를 지운다 (D2 — soft-delete 는 오브젝트를 남긴다).
+ * 보존 기간 purge 가 Qdrant 포인트를 영구 삭제할 때 orphan 오브젝트를 남기지 않게 쓴다(bulk-delete 는 리뷰 1차 결정으로 객체를 남긴다).
+ * 위치는 payload 의 bucket(없으면 store 기본 버킷)·objectKey 다. general/secrets payload 와 objectKey 없는 payload 는 건너뛴다.
+ * best-effort: 초기화·삭제 실패는 throw 하지 않고 errors 로 돌려준다(hard-purge 와 같은 정책 — 호출자가 기록한다).
+ *
+ * @param payloads - 영구 삭제한(또는 삭제할) 포인트의 payload 목록
+ * @returns 지운 오브젝트(`bucket/objectKey`)와 실패 사유
+ */
+export async function deleteStoreObjects(
+  payloads: ReadonlyArray<Record<string, unknown> | null | undefined>,
+): Promise<{ deleted: string[]; errors: string[] }> {
+  const refs: Array<{ bucket: string; objectKey: string }> = [];
+  for (const payload of payloads) {
+    const store = payload?.store;
+    const objectKey = payload?.objectKey;
+    if ((store !== "images" && store !== "files") || typeof objectKey !== "string" || objectKey === "") continue;
+    const bucket = typeof payload?.bucket === "string" && payload.bucket !== "" ? payload.bucket : resolveBucket(store);
+    refs.push({ bucket, objectKey });
+  }
+  const deleted: string[] = [];
+  const errors: string[] = [];
+  if (refs.length === 0) return { deleted, errors };
+
+  /* CLI 단발·daemon 경로는 bootstrap init 이 없을 수 있으므로 lazy-init (lazyInit.ts 는 이 모듈을 import 하므로 직접 부른다) */
+  if (!isMinioReady()) {
+    try {
+      await initMinio();
+    } catch (err) {
+      errors.push(`MinIO 미초기화 — 오브젝트 ${refs.length}건을 지우지 못했습니다: ${(err as Error).message}`);
+      return { deleted, errors };
+    }
+  }
+  for (const { bucket, objectKey } of refs) {
+    try {
+      await deleteObject(bucket, objectKey);
+      deleted.push(`${bucket}/${objectKey}`);
+    } catch (err) {
+      errors.push(`MinIO deleteObject 실패 (${bucket}/${objectKey}): ${(err as Error).message}`);
+    }
+  }
+  return { deleted, errors };
 }
 
 /** 오브젝트 목록 항목 */

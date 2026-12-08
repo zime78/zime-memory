@@ -3,11 +3,10 @@
  * 임베딩 모델 변경 시 전체 메모리의 벡터를 재생성한다.
  */
 import { z } from "zod";
-import { generateEmbedding, isEmbeddingOff, getProvider } from "../services/embeddingService.js";
-import { scrollMemories, upsertMemory, getCollectionDimensions, recreateCollection } from "../services/qdrantService.js";
+import { buildEmbeddingMetadata, generateEmbedding, isEmbeddingOff, getProvider } from "../services/embeddingService.js";
+import { scrollMemories, upsertMemory, getCollectionDimensions } from "../services/qdrantService.js";
 import type { MemoryPayload } from "../types/index.js";
 import { jsonResponse, errorResponse } from "../utils/response.js";
-import { info, warn } from "../utils/logger.js";
 
 export const memoryReindexSchema = z.object({
   /** 확인 문구 — "CONFIRM"을 입력해야 실행된다 (실수 방지) */
@@ -28,35 +27,37 @@ export async function memoryReindex(args: MemoryReindexInput) {
   if (isEmbeddingOff()) {
     return errorResponse(
       "임베딩이 비활성(off) 상태입니다. 재인덱싱을 수행하려면 " +
-        "EMBEDDING_PROVIDER를 ollama 또는 local로 설정하세요."
+        "EMBEDDING_PROVIDER를 openai 또는 local로 설정하세요."
     );
   }
 
-  // 현재 프로바이더의 차원과 컬렉션 차원 비교 — 불일치 시 컬렉션 재생성
+  // 차원 변경은 기존 컬렉션을 제자리 삭제하지 않는다. 별도 마이그레이션이 필요하다.
   const provider = await getProvider();
   const providerDims = provider.dimensions;
   try {
     const collectionDims = await getCollectionDimensions();
 
     if (collectionDims !== undefined && collectionDims !== providerDims) {
-      warn(
-        `[REINDEX] 차원 불일치 감지: 컬렉션=${collectionDims}차원, ` +
-          `프로바이더(${provider.name})=${providerDims}차원. 컬렉션을 재생성합니다.`
+      return errorResponse(
+        `재인덱싱 중단: 컬렉션=${collectionDims}차원, ` +
+          `프로바이더(${provider.name})=${providerDims}차원입니다. ` +
+          "원본 컬렉션 스냅샷을 만든 뒤 새 컬렉션으로 마이그레이션해야 합니다."
       );
-      await recreateCollection(providerDims);
-      info(`[REINDEX] 컬렉션 재생성 완료 (${providerDims}차원)`);
     }
   } catch (err) {
-    warn(`[REINDEX] 차원 확인 실패, 재인덱싱을 계속 진행합니다: ${err}`);
+    return errorResponse(
+      `재인덱싱 중단: 컬렉션 차원을 확인하지 못했습니다: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
   let processed = 0;
   let failed = 0;
+  const failedIds: string[] = [];
   let offset: string | undefined = undefined;
 
   // 전체 메모리를 배치 단위로 순회하며 벡터를 재생성한다
   while (true) {
-    const batch = await scrollMemories(undefined, 50, offset);
+    const batch = await scrollMemories({ includeDeleted: true }, 50, offset);
     if (batch.points.length === 0) break;
 
     for (const point of batch.points) {
@@ -67,11 +68,16 @@ export async function memoryReindex(args: MemoryReindexInput) {
         const textToEmbed = title ? `${title}\n\n${content}` : content;
 
         // 새 임베딩 모델로 벡터를 재생성하고 upsert한다
-        const vector = await generateEmbedding(textToEmbed);
-        await upsertMemory(String(point.id), vector, payload as unknown as MemoryPayload);
+        const vector = await generateEmbedding(textToEmbed, "document");
+        const nextPayload = {
+          ...payload,
+          ...buildEmbeddingMetadata("synced"),
+        } as unknown as MemoryPayload;
+        await upsertMemory(String(point.id), vector, nextPayload);
         processed++;
       } catch {
         failed++;
+        if (failedIds.length < 20) failedIds.push(String(point.id));
       }
     }
 
@@ -80,9 +86,10 @@ export async function memoryReindex(args: MemoryReindexInput) {
   }
 
   return jsonResponse({
-    success: true,
+    success: failed === 0,
     message: `재인덱싱 완료: ${processed}건 처리, ${failed}건 실패`,
     processed,
     failed,
+    ...(failedIds.length > 0 ? { failedIds } : {}),
   });
 }

@@ -38,7 +38,7 @@ async function ping(): Promise<boolean> {
 }
 
 /**
- * 현재 연결 상태를 반��한다.
+ * 현재 연결 상태를 반환한다.
  * 캐시가 비활성이면 항상 true를 반환한다 (서버 모드).
  */
 export function isOnline(): boolean {
@@ -106,10 +106,24 @@ export function isNetworkError(err: unknown): boolean {
 export function handleNetworkError(err: unknown, operation: string): never {
   if (isNetworkError(err)) {
     online = false;
-    warn(`[CONNECTION] 오프라인 전환 — ${operation} 중 네트워크 에러 감지`);
-    throw new Error(`오프라인 모드에서는 ${operation} 작업을 수행할 수 없습니다. SSH 터널 연결을 확인하세요.`);
+    const msg = err instanceof Error ? err.message : String(err);
+    const reason = classifyNetworkError(msg);
+    warn(`[CONNECTION] 오프라인 전환 — ${operation}: ${reason}`);
+    throw new Error(`오프라인 [${operation}]: ${reason}`);
   }
   throw err;
+}
+
+/** 네트워크 에러를 구체적 원인으로 분류한다 */
+function classifyNetworkError(message: string): string {
+  const msg = message.toLowerCase();
+  if (msg.includes("econnrefused")) return "서비스 연결 거부 — Qdrant/임베딩 서버/MinIO가 중지됨";
+  if (msg.includes("etimedout")) return "연결 타임아웃 — NAS 네트워크 접근 불가";
+  if (msg.includes("econnreset")) return "연결 리셋 — SSH 터널이 예기치 않게 끊어짐";
+  if (msg.includes("enetunreach")) return "네트워크 도달 불가 — NAS 호스트 접근 불가";
+  if (msg.includes("fetch failed")) return "HTTP 요청 실패 — Qdrant 서비스 응답 없음";
+  if (msg.includes("abort")) return "요청 타임아웃 — 서비스 응답이 너무 느림";
+  return `네트워크 오류: ${message}`;
 }
 
 /**

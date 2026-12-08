@@ -5,7 +5,7 @@
  */
 
 import { z } from "zod";
-import { getCollectionInfo, scrollMemories, countByFilter } from "../services/qdrantService.js";
+import { scrollMemories, countByFilter } from "../services/qdrantService.js";
 import { jsonResponse, errorResponse } from "../utils/response.js";
 
 /** memory_count 도구의 입력 스키마 */
@@ -19,8 +19,8 @@ export const memoryCountSchema = z.object({
 export type MemoryCountInput = z.infer<typeof memoryCountSchema>;
 
 /**
- * 메모리 건수를 조회한다.
- * groupBy가 없으면 컬렉션의 총 포인트 수를 반환한다.
+ * 메모리 건수를 조회한다 (soft-delete 된 휴지통 항목은 모든 store 에서 제외 — D6).
+ * groupBy가 없으면 활성 포인트 수를 반환한다.
  * groupBy가 있으면 모든 메모리를 순회하여 해당 필드별 건수를 집계한다.
  *
  * @param args - 그룹화 기준
@@ -29,10 +29,14 @@ export type MemoryCountInput = z.infer<typeof memoryCountSchema>;
 export async function memoryCount(args: MemoryCountInput) {
   // secrets store만 조회 — SQLCipher countSecrets 호출
   if (args.store === "secrets") {
-    const { countSecrets, isSqlcipherReady } = await import("../services/sqlcipherService.js");
-    /* isSqlcipherReady 가드 — 미초기화 시 에러 응답 반환 */
+    const { countSecrets, isSqlcipherReady, initSqlcipher } = await import("../services/sqlcipherService.js");
+    /* CLI 단발 호출에서는 daemon bootstrap init 이 없으므로 lazy-init — memorySave 와 동일 패턴 */
     if (!isSqlcipherReady()) {
-      return errorResponse("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
+      try {
+        await initSqlcipher();
+      } catch {
+        return errorResponse("SQLCipher가 초기화되지 않았습니다. ZIME_ENCRYPTION_KEY 환경변수를 확인하세요.");
+      }
     }
     const result = countSecrets("secret_type");
     return jsonResponse({
@@ -44,18 +48,25 @@ export async function memoryCount(args: MemoryCountInput) {
 
   // all — Qdrant(general/images/files) + SQLCipher(secrets) 합산
   if (args.store === "all" && !args.groupBy) {
-    const { countSecrets, isSqlcipherReady } = await import("../services/sqlcipherService.js");
-    /* isSqlcipherReady 가드 — 미초기화 시 secrets는 0으로 합산 */
+    const { countSecrets, isSqlcipherReady, initSqlcipher } = await import("../services/sqlcipherService.js");
+    /* CLI 단발 호출에서는 daemon bootstrap init 이 없으므로 lazy-init — 실패 시 secrets는 0으로 합산 */
+    if (!isSqlcipherReady()) {
+      try {
+        await initSqlcipher();
+      } catch {
+        /* init 실패 — secrets 는 0 으로 합산 */
+      }
+    }
     const secretsTotal = isSqlcipherReady() ? countSecrets("secret_type").total : 0;
-    const [qdrantInfo] = await Promise.all([
-      getCollectionInfo(),
-    ]);
+    /* D6: 컬렉션 원시 pointsCount 는 soft-delete(휴지통) 포인트를 포함한다 — store 별 count 와 같은 기준
+     * (buildFilter 기본 = 휴지통 제외)으로 센다. stats 의 pointsCount·totalPoints 는 원시 값 그대로다. */
+    const qdrantActive = await countByFilter({});
     const secretsResult = { total: secretsTotal };
     return jsonResponse({
       store: "all",
-      total: qdrantInfo.pointsCount + secretsResult.total,
+      total: qdrantActive + secretsResult.total,
       byStore: {
-        qdrant: qdrantInfo.pointsCount,
+        qdrant: qdrantActive,
         secrets: secretsResult.total,
       },
     });
@@ -64,16 +75,10 @@ export async function memoryCount(args: MemoryCountInput) {
   // 특정 Qdrant store 필터 적용 (general/images/files)
   const storeFilter = args.store !== "all" ? { store: args.store } : undefined;
 
-  // groupBy가 없으면 총 건수만 반환
+  // groupBy가 없으면 총 건수만 반환 — all + groupBy 없음은 위에서 처리되므로 여기는 store 필터가 항상 있다
   if (!args.groupBy) {
-    if (storeFilter) {
-      // store 필터가 있으면 countByFilter 사용
-      const total = await countByFilter(storeFilter);
-      return jsonResponse({ store: args.store, total });
-    }
-    // all + groupBy 없음은 위에서 처리됨 — 여기는 도달하지 않음
-    const info = await getCollectionInfo();
-    return jsonResponse({ total: info.pointsCount });
+    const total = await countByFilter(storeFilter ?? {});
+    return jsonResponse({ store: args.store, total });
   }
 
   // groupBy가 있으면 전체 메모리를 순회하여 집계 (store 필터 적용)
@@ -82,7 +87,8 @@ export async function memoryCount(args: MemoryCountInput) {
   let offset: string | undefined = undefined;
 
   while (true) {
-    const result = await scrollMemories(storeFilter, 100, offset);
+    /* D6: store all 도 빈 필터({})로 넘겨 buildFilter 의 휴지통 제외를 적용한다 (undefined 면 필터 없이 전부 센다) */
+    const result = await scrollMemories(storeFilter ?? {}, 100, offset);
 
     for (const point of result.points) {
       const payload = point.payload as Record<string, unknown> | null;

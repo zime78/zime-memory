@@ -3,24 +3,69 @@
  * Qdrant 스냅샷, MinIO NAS 동기화, SQLCipher 파일 복사의 통합 백업을 담당한다.
  */
 
+import { randomUUID } from "node:crypto";
 import { config } from "../config.js";
 import { info, error as logError } from "../utils/logger.js";
-import { mkdir, writeFile, copyFile, stat, readdir, unlink } from "fs/promises";
+import { stat, unlink, mkdtemp, rm } from "fs/promises";
 import { existsSync } from "fs";
-import { join, dirname } from "path";
+import { basename, join } from "path";
+import { tmpdir } from "node:os";
 import { execFile } from "child_process";
-import { fileURLToPath } from "url";
+import { downloadFileWithCurl } from "./snapshotDownloader.js";
+import {
+  copyBufferWithProcess,
+  copyFileWithProcess,
+  listFilesWithProcess,
+  pathExistsWithProcess,
+  removeFileWithProcess,
+  waitForWritableDirectoryWithProcess,
+} from "./filesystemCopier.js";
 import {
   listObjects,
   downloadObject,
   resolveBucket,
 } from "./minioService.js";
+import { ensureMinioReady } from "./lazyInit.js";
+import { copyVerifiedSqlcipherSnapshot, withVerifiedSqlcipherSnapshot } from "./safetyService.js";
+
+/**
+ * 스냅샷 이름을 검증한다. (SSH 명령 주입 방지)
+ * 허용: 영문, 숫자, 하이픈, 언더스코어, 마침표만 가능
+ */
+function validateSnapshotName(name: string): string {
+  if (!/^[a-zA-Z0-9_\-]+\.db$/.test(name)) {
+    throw new Error(`유효하지 않은 스냅샷 이름입니다: ${name}`);
+  }
+  return name;
+}
 
 /** Qdrant 스냅샷 응답 타입 */
 interface SnapshotInfo {
   name: string;
   creation_time: string;
   size: number;
+}
+
+/**
+ * 타임아웃이 있는 fetch. bare fetch 는 무응답 서버에서 무한 hang 하므로,
+ * 호스트 메모리 압박으로 Qdrant(Docker) 가 순간 연결을 못 받을 때 백업이 이벤트 루프를
+ * 장시간 점유 → daemon heartbeat stale → watchdog 재시작을 유발했던 이슈를 막는다.
+ *
+ * @param timeoutMs 미지정 시 config.qdrant.timeoutMs (연결 지연 대비). 대용량 스냅샷
+ *                  다운로드는 호출부에서 config.backup.opTimeoutMs 를 명시한다.
+ */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs: number = config.qdrant.timeoutMs,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -39,7 +84,7 @@ export async function createSnapshot(): Promise<SnapshotInfo> {
     headers["api-key"] = config.qdrant.apiKey;
   }
 
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method: "POST",
     headers,
   });
@@ -67,7 +112,7 @@ export async function listSnapshots(): Promise<SnapshotInfo[]> {
     headers["api-key"] = config.qdrant.apiKey;
   }
 
-  const response = await fetch(url, { headers });
+  const response = await fetchWithTimeout(url, { headers });
 
   if (!response.ok) {
     const body = await response.text();
@@ -79,31 +124,12 @@ export async function listSnapshots(): Promise<SnapshotInfo[]> {
 }
 
 /**
- * 스냅샷 파일을 다운로드한다.
- *
- * @param snapshotName - 다운로드할 스냅샷 이름
- * @returns 스냅샷 파일의 바이너리 데이터
- */
-async function downloadSnapshot(snapshotName: string): Promise<ArrayBuffer> {
-  const url = `${config.qdrant.url}/collections/${config.qdrant.collectionName}/snapshots/${snapshotName}`;
-
-  const headers: Record<string, string> = {};
-  if (config.qdrant.apiKey) {
-    headers["api-key"] = config.qdrant.apiKey;
-  }
-
-  const response = await fetch(url, { headers });
-
-  if (!response.ok) {
-    throw new Error(`스냅샷 다운로드 실패 (HTTP ${response.status})`);
-  }
-
-  return response.arrayBuffer();
-}
-
-/**
- * 스냅샷을 NAS 경로로 복사한다.
+ * 스냅샷을 NAS 경로로 스트리밍 복사한다.
  * NAS_BACKUP_PATH 환경변수가 설정되어 있어야 한다.
+ *
+ * 기존 구현은 스냅샷 전체를 arrayBuffer() 로 RAM 에 통째로 올린 뒤 파일에 기록했는데,
+ * 호스트 메모리 압박 시 이 스파이크가 swap storm → daemon 정지 → watchdog 재시작의
+ * 방아쇠가 됐다. 이제 response.body 를 디스크로 직접 흘려보내 메모리 사용을 상수로 유지한다.
  *
  * @param snapshotName - 복사할 스냅샷 이름
  * @returns 복사된 파일 경로
@@ -114,19 +140,36 @@ export async function copySnapshotToNas(snapshotName: string): Promise<string> {
     throw new Error("NAS 백업 경로가 설정되지 않았습니다 (NAS_BACKUP_PATH 환경변수)");
   }
 
-  // NAS 디렉토리가 없으면 생성
-  if (!existsSync(nasPath)) {
-    await mkdir(nasPath, { recursive: true });
+  const url = `${config.qdrant.url}/collections/${config.qdrant.collectionName}/snapshots/${snapshotName}`;
+  const headers: Record<string, string> = {};
+  if (config.qdrant.apiKey) {
+    headers["api-key"] = config.qdrant.apiKey;
   }
 
-  // 스냅샷 다운로드 후 NAS에 저장
-  const data = await downloadSnapshot(snapshotName);
   const destPath = join(nasPath, snapshotName);
+  const stagingPath = join(tmpdir(), `zime-memory-snapshot-${randomUUID()}.tmp`);
 
-  await writeFile(destPath, Buffer.from(data));
-
-  info(`스냅샷 NAS 복사 완료: ${destPath}`);
-  return destPath;
+  try {
+    await downloadFileWithCurl({
+      url,
+      destinationPath: stagingPath,
+      timeoutMs: config.backup.opTimeoutMs,
+      headers,
+      curlPath:
+        process.env.ZIME_CURL_PATH ||
+        (process.platform === "darwin" ? "/usr/bin/curl" : "curl"),
+    });
+    const copied = await copyFileWithProcess({
+      sourcePath: stagingPath,
+      destinationPath: destPath,
+      timeoutMs: config.backup.opTimeoutMs,
+      mode: 0o600,
+    });
+    info(`스냅샷 NAS 복사 완료: ${destPath} (${copied.bytes} bytes)`);
+    return destPath;
+  } finally {
+    await unlink(stagingPath).catch(() => undefined);
+  }
 }
 
 // ─────────────────────────────────────────────
@@ -134,7 +177,35 @@ export async function copySnapshotToNas(snapshotName: string): Promise<string> {
 // ─────────────────────────────────────────────
 
 /**
- * SQLCipher DB 파일을 NAS에 타임스탬프 포함하여 복사한다.
+ * Phase 2 — jobQueue 의 완료 dedup 마커(jobs-completed.sqlite)를 NAS 에 복사한다.
+ * 인플라이트 큐(jobs.log / jobs-index.json) 는 daemon catch-up 으로 처리되므로 백업 대상에서 제외.
+ *
+ * @returns 복사된 파일 경로 + 크기, 원본 파일 부재 시 null
+ */
+export async function backupJobQueueMarker(): Promise<{ backupPath: string; size: number } | null> {
+  const nasPath = config.backup.nasPath;
+  if (!nasPath) return null;
+  const queueDir = config.asyncSync.queueDir;
+  const markerPath = join(queueDir, "jobs-completed.sqlite");
+  if (!existsSync(markerPath)) return null;
+
+  const queueBackupDir = join(nasPath, "queue");
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const destPath = join(queueBackupDir, `jobs-completed_${timestamp}.sqlite`);
+  const copied = await copyFileWithProcess({
+    sourcePath: markerPath,
+    destinationPath: destPath,
+    timeoutMs: config.backup.opTimeoutMs,
+    mode: 0o600,
+  });
+  info(`[BACKUP] jobs-completed.sqlite 복사 완료: ${destPath} (${copied.bytes} bytes)`);
+  return { backupPath: destPath, size: copied.bytes };
+}
+
+/**
+ * SQLCipher DB를 NAS에 타임스탬프 포함하여 백업한다.
+ * main 파일 복사 대신 WAL 커밋까지 포함한 검증 스냅샷(VACUUM INTO + 같은 키 integrity_check)을 복사한다 (D5).
+ * 검증·복사가 실패하면 throw 해 통합 백업 오류로 집계된다("오류 0건" 오보 방지).
  * @returns 복사된 파일 경로
  */
 export async function backupSqlcipher(): Promise<{
@@ -152,19 +223,13 @@ export async function backupSqlcipher(): Promise<{
   }
 
   const sqlcipherDir = join(nasPath, "sqlcipher");
-  if (!existsSync(sqlcipherDir)) {
-    await mkdir(sqlcipherDir, { recursive: true });
-  }
-
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const destPath = join(sqlcipherDir, `secrets_${timestamp}.db`);
 
-  await copyFile(dbPath, destPath);
+  const copied = await copyVerifiedSqlcipherSnapshot(destPath);
 
-  const fileInfo = await stat(destPath);
-
-  info(`SQLCipher 백업 완료: ${destPath} (${fileInfo.size} bytes)`);
-  return { backupPath: destPath, size: fileInfo.size };
+  info(`SQLCipher 백업 완료: ${destPath} (${copied.bytes} bytes, 검증 ${copied.rowCount}행)`);
+  return { backupPath: destPath, size: copied.bytes };
 }
 
 /**
@@ -181,30 +246,29 @@ export async function syncMinioToNas(): Promise<{
     throw new Error("NAS 백업 경로가 설정되지 않았습니다 (NAS_BACKUP_PATH 환경변수)");
   }
 
+  /* 단발 CLI/백업 프로세스는 daemon bootstrap을 거치지 않으므로 여기서 lazy-init 한다. */
+  await ensureMinioReady();
+
   let imagesSynced = 0;
   let filesSynced = 0;
 
   for (const store of ["images", "files"] as const) {
     const bucket = resolveBucket(store);
     const storeDir = join(nasPath, "minio", store);
-    if (!existsSync(storeDir)) {
-      await mkdir(storeDir, { recursive: true });
-    }
 
     const objects = await listObjects(bucket, undefined, 10000);
 
     for (const obj of objects) {
       const destPath = join(storeDir, obj.key);
-      if (existsSync(destPath)) continue; // 이미 동기화됨
-
-      /* 하위 디렉토리 생성 */
-      const destDir = join(storeDir, ...obj.key.split("/").slice(0, -1));
-      if (destDir !== storeDir && !existsSync(destDir)) {
-        await mkdir(destDir, { recursive: true });
-      }
+      const metadataTimeoutMs = Math.min(config.backup.opTimeoutMs, 10_000);
+      if (await pathExistsWithProcess(destPath, metadataTimeoutMs)) continue;
 
       const buffer = await downloadObject(bucket, obj.key);
-      await writeFile(destPath, buffer);
+      await copyBufferWithProcess(buffer, {
+        destinationPath: destPath,
+        timeoutMs: config.backup.opTimeoutMs,
+        mode: 0o600,
+      });
 
       if (store === "images") imagesSynced++;
       else filesSynced++;
@@ -230,12 +294,27 @@ export interface UnifiedBackupResult {
  */
 export async function createUnifiedBackup(): Promise<UnifiedBackupResult> {
   const result: UnifiedBackupResult = { errors: [] };
+  let nasReady = false;
+
+  if (config.backup.nasPath) {
+    try {
+      await waitForWritableDirectoryWithProcess(
+        config.backup.nasPath,
+        config.backup.opTimeoutMs,
+      );
+      nasReady = true;
+    } catch (err) {
+      const msg = `NAS 백업 볼륨 준비 실패: ${err instanceof Error ? err.message : String(err)}`;
+      logError(msg);
+      result.errors.push(msg);
+    }
+  }
 
   /* 1. Qdrant 스냅샷 */
   try {
     const snapshot = await createSnapshot();
     result.qdrant = { snapshotName: snapshot.name, size: snapshot.size };
-    if (config.backup.nasPath) {
+    if (config.backup.nasPath && nasReady) {
       await copySnapshotToNas(snapshot.name);
     }
   } catch (err) {
@@ -245,7 +324,7 @@ export async function createUnifiedBackup(): Promise<UnifiedBackupResult> {
   }
 
   /* 2. MinIO→NAS 동기화 */
-  if (config.backup.nasPath) {
+  if (config.backup.nasPath && nasReady) {
     try {
       result.minio = await syncMinioToNas();
     } catch (err) {
@@ -256,11 +335,22 @@ export async function createUnifiedBackup(): Promise<UnifiedBackupResult> {
   }
 
   /* 3. SQLCipher 백업 */
-  if (config.sqlcipher.encryptionKey && config.backup.nasPath) {
+  if (config.sqlcipher.encryptionKey && config.backup.nasPath && nasReady) {
     try {
       result.sqlcipher = await backupSqlcipher();
     } catch (err) {
       const msg = `SQLCipher 백업 실패: ${err instanceof Error ? err.message : String(err)}`;
+      logError(msg);
+      result.errors.push(msg);
+    }
+  }
+
+  /* 3.5. Phase 2 — jobQueue 완료 dedup 마커 백업 (best-effort) */
+  if (config.backup.nasPath && nasReady) {
+    try {
+      await backupJobQueueMarker();
+    } catch (err) {
+      const msg = `jobQueue marker 백업 실패: ${err instanceof Error ? err.message : String(err)}`;
       logError(msg);
       result.errors.push(msg);
     }
@@ -275,13 +365,11 @@ export async function createUnifiedBackup(): Promise<UnifiedBackupResult> {
     result.errors.push(msg);
   }
 
-  if (config.backup.nasPath) {
+  if (config.backup.nasPath && nasReady) {
     try {
       await pruneNasBackups(config.backup.nasPath, config.backup.maxNasBackups);
       const sqlcipherDir = join(config.backup.nasPath, "sqlcipher");
-      if (existsSync(sqlcipherDir)) {
-        await pruneNasBackups(sqlcipherDir, config.backup.maxNasBackups);
-      }
+      await pruneNasBackups(sqlcipherDir, config.backup.maxNasBackups);
     } catch (err) {
       const msg = `NAS 백업 프루닝 실패: ${err instanceof Error ? err.message : String(err)}`;
       logError(msg);
@@ -309,7 +397,7 @@ async function deleteSnapshot(snapshotName: string): Promise<void> {
     headers["api-key"] = config.qdrant.apiKey;
   }
 
-  const response = await fetch(url, { method: "DELETE", headers });
+  const response = await fetchWithTimeout(url, { method: "DELETE", headers });
 
   if (!response.ok) {
     const body = await response.text();
@@ -358,12 +446,12 @@ export async function pruneQdrantSnapshots(maxCount: number): Promise<number> {
  * @returns 삭제된 파일 수
  */
 export async function pruneNasBackups(dir: string, maxCount: number): Promise<number> {
-  if (!existsSync(dir)) return 0;
-
-  const files = (await readdir(dir))
-    .filter(f => !f.startsWith(".") && f !== "minio")  // 숨김 파일 및 minio 디렉토리 제외
+  const metadataTimeoutMs = Math.min(config.backup.opTimeoutMs, 10_000);
+  const files = (await listFilesWithProcess(dir, metadataTimeoutMs))
+    .map((filePath) => basename(filePath))
+    .filter((file) => !file.startsWith("."))
     .sort()
-    .reverse();  // 타임스탬프 포함 파일명이므로 역순 = 최신 우선
+    .reverse();
 
   const toDelete = files.slice(maxCount);
   let deleted = 0;
@@ -371,12 +459,9 @@ export async function pruneNasBackups(dir: string, maxCount: number): Promise<nu
   for (const file of toDelete) {
     const filePath = join(dir, file);
     try {
-      const fileStat = await stat(filePath);
-      if (fileStat.isFile()) {
-        await unlink(filePath);
-        info(`[PRUNE] NAS 백업 삭제: ${file}`);
-        deleted++;
-      }
+      await removeFileWithProcess(filePath, metadataTimeoutMs);
+      info(`[PRUNE] NAS 백업 삭제: ${file}`);
+      deleted++;
     } catch (err) {
       logError(`[PRUNE] NAS 백업 삭제 실패 (${file}): ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -403,12 +488,6 @@ function execAsync(
       else resolve({ stdout: stdout.toString(), stderr: stderr.toString() });
     });
   });
-}
-
-/** 프로젝트 루트 경로를 구한다 */
-function getProjectRoot(): string {
-  const __filename = fileURLToPath(import.meta.url);
-  return join(dirname(__filename), "..", "..");
 }
 
 /** SSH 원격 백업 설정 검증 */
@@ -455,14 +534,17 @@ export interface RemoteSnapshot {
 
 /**
  * SSH를 통해 시크릿 데이터를 원격 호스트에 백업한다.
- * rsync로 secrets.db, .env, safety-backups를 전송하고 타임스탬프 스냅샷을 생성한다.
+ * rsync로 검증된 secrets.db 스냅샷과 safety-backups를 전송하고 타임스탬프 스냅샷을 생성한다.
+ * `.env`(ZIME_ENCRYPTION_KEY 포함)는 보내지 않고, 옛 빌드가 올려 둔 원격 `current/.env` 는 전송 전에 지운다 —
+ * 암호문과 키를 같은 원격지에 두면 백업지 1곳 유출로 복호화까지 가능해진다
+ * (S1·RF3, scripts/ssh-backup.sh 의 2026-06-11 P0-2 조치와 같은 정책). 지우지 못하면 어떤 전송도 없이 백업을 실패로 끝낸다.
+ * 검증 스냅샷(current/)이 실패해도 safety-backups 는 새 파일만 추가(--ignore-existing, --delete 없음)로 보낸 뒤
+ * 부분 실패로 throw 한다 (RF12). 그 추가 동기화까지 실패하면 두 원인을 한 오류에 함께 담는다.
  */
 export async function backupToRemote(): Promise<RemoteBackupResult> {
   const { host, path: remotePath, maxSnapshots } = getSshBackupConfig();
-  const projectRoot = getProjectRoot();
   const dbPath = config.sqlcipher.dbPath;
-  const envPath = join(projectRoot, ".env");
-  const safetyDir = join(projectRoot, "data", "safety-backups");
+  const safetyDir = config.backup.safetyBackupDir;
 
   // 1. SSH 연결 확인
   try {
@@ -479,23 +561,71 @@ export async function backupToRemote(): Promise<RemoteBackupResult> {
   // 3. 원격 디렉토리 생성
   await execAsync("ssh", [host, `mkdir -p ${remotePath}/{current,safety-backups,snapshots}`]);
 
-  // 4. rsync — 최신 DB + .env 전송
-  const rsyncFiles = [dbPath];
-  if (existsSync(envPath)) rsyncFiles.push(envPath);
-  await execAsync("rsync", ["-az", ...rsyncFiles, `${host}:${remotePath}/current/`]);
-  await execAsync("ssh", [host, `chmod 600 ${remotePath}/current/*`]);
-  info(`[SSH-BACKUP] current/ 동기화 완료 (${host}:${remotePath})`);
+  // 3-1. 옛 빌드가 올린 원격 current/.env 제거 (RF3 — scripts/ssh-backup.sh 와 같은 대상, 멱등).
+  //      경로는 위 mkdir·아래 rsync·chmod 와 같은 원격 셸 전개를 따르도록 인용하지 않는다 — 작은따옴표로 감싸면
+  //      기본값 `~/zime-memory-backup` 의 `~` 가 전개되지 않아 rm -f 가 없는 경로를 조용히 지나친다. `--` 로 옵션 해석만 막는다.
+  //      지우지 못하면 키가 암호문 옆에 계속 남을 수 있으므로 스냅샷을 보내기 전에 백업을 실패로 끝낸다.
+  //      병합 규칙(RF3 ↔ RF12): 이 정리는 아래 4 의 try(검증 스냅샷 부분 실패) 앞·밖에 둔다 — 정리 실패는 "부분 실패 후
+  //      safety-backups 계속" 보다 우선하며, safety-backups 를 포함해 어떤 전송도 하지 않는다(테스트가 rsync·scp 0건을 고정).
+  //      (메시지에 연결 오류 분류 키워드를 넣지 않는다 — 권한 오류가 exit 3 으로 오분류되지 않게)
+  try {
+    await execAsync("ssh", [host, `rm -f -- ${remotePath}/current/.env`]);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    // rm -f 는 파일이 없어도 성공하므로 실패 원인은 권한·읽기 전용 FS·전송 오류다 — 파일이 남았다고 단정하지 않는다
+    throw new Error(
+      `원격 current/.env 정리 실패로 원격 백업을 중단했습니다 (${host}:${remotePath}/current/.env) — ` +
+        `그 파일이 남아 있을 수 있으니 원격에서 직접 확인·삭제하고, 남아 있었다면 그 파일에 있던 키·자격증명의 회전을 검토하세요: ${reason}`,
+    );
+  }
+
+  // 4. rsync — 검증된 최신 DB 스냅샷만 전송 (SSH 암호화 전송, chmod 600 적용).
+  //    .env 는 보내지 않는다 (S1). main 파일 대신 WAL 커밋까지 포함한 VACUUM INTO 스냅샷을 보낸다 (D5) —
+  //    스테이징 파일 이름이 secrets.db 라 아래 원격 cp 의 current/secrets.db 와 맞는다.
+  //    검증·전송이 실패해도(RF12) 5 의 safety-backups 동기화는 한다 — 다만 로컬 상태가 의심스러운 실행이므로
+  //    원격 사본을 지우거나(--delete) 같은 이름을 덮어쓰지 않고 새 파일만 추가(--ignore-existing)하며,
+  //    6·7(원격 스냅샷·프루닝) 없이 부분 실패로 throw 한다. 안전백업은 타임스탬프 이름의 불변 파일이다.
+  let snapshot: { bytes: number; rowCount: number } | undefined;
+  let snapshotError: string | undefined;
+  try {
+    const sent = await withVerifiedSqlcipherSnapshot(async (snapshotPath, meta) => {
+      await execAsync("rsync", ["-az", snapshotPath, `${host}:${remotePath}/current/`]);
+      return meta;
+    });
+    await execAsync("ssh", [host, `chmod 600 ${remotePath}/current/*`]);
+    snapshot = sent; // chmod 까지 끝나야 이 단계 성공 — 실패하면 아래 부분 실패 경로로 간다
+    info(`[SSH-BACKUP] current/ 동기화 완료 (${host}:${remotePath})`);
+  } catch (err) {
+    snapshotError = err instanceof Error ? err.message : String(err);
+    logError(`[SSH-BACKUP] current/ 검증 스냅샷 단계 실패 — safety-backups 는 새 파일만 추가합니다: ${snapshotError}`);
+  }
 
   // 5. safety-backups 동기화
   let safetyBackupsSynced = false;
   if (existsSync(safetyDir)) {
-    await execAsync("rsync", [
-      "-az", "--delete",
-      `${safetyDir}/`,
-      `${host}:${remotePath}/safety-backups/`,
-    ]);
+    try {
+      await execAsync("rsync", [
+        "-az", ...(snapshot ? ["--delete"] : ["--ignore-existing"]),
+        `${safetyDir}/`,
+        `${host}:${remotePath}/safety-backups/`,
+      ]);
+    } catch (err) {
+      if (snapshot) throw err; // 정상 경로의 동기화 실패는 기존처럼 그대로 던진다
+      // 부분 실패 경로에서 이 rsync 까지 실패하면 원래 원인(검증 스냅샷 실패)이 사라지지 않도록 둘 다 담아 던진다 (RF12)
+      throw new Error(
+        `SSH 원격 백업 부분 실패 — current/ 검증 스냅샷 단계 실패(원격 스냅샷 미생성): ${snapshotError}; ` +
+          `safety-backups 추가 동기화도 실패: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     safetyBackupsSynced = true;
-    info(`[SSH-BACKUP] safety-backups/ 동기화 완료`);
+    info(`[SSH-BACKUP] safety-backups/ 동기화 완료${snapshot ? "" : " (새 파일만 추가 — --ignore-existing)"}`);
+  }
+  if (!snapshot) {
+    throw new Error(
+      `SSH 원격 백업 부분 실패 — current/ 검증 스냅샷 단계 실패(원격 스냅샷 미생성, safety-backups ${
+        safetyBackupsSynced ? "추가 동기화됨" : "대상 없음"
+      }): ${snapshotError}`,
+    );
   }
 
   // 6. 타임스탬프 스냅샷 생성
@@ -522,14 +652,12 @@ export async function backupToRemote(): Promise<RemoteBackupResult> {
     /* 프루닝 실패는 무시 */
   }
 
-  // 8. DB 크기 확인
-  const fileInfo = await stat(dbPath);
-
+  // 8. DB 크기 — 실제로 보낸 검증 스냅샷 크기
   return {
     host,
     path: remotePath,
     snapshotName,
-    dbSize: fileInfo.size,
+    dbSize: snapshot.bytes,
     safetyBackupsSynced,
     snapshotsPruned,
   };
@@ -621,18 +749,19 @@ export async function listRemoteSnapshots(): Promise<RemoteSnapshot[]> {
 }
 
 /**
- * 원격 스냅샷을 로컬로 복원한다.
- * 주의: 현재 secrets.db를 덮어쓰므로 사전에 로컬 safety-backup을 자동 생성한다.
+ * 원격 스냅샷을 로컬로 복원한다 (G7·G4-R1·RF6).
+ * 원격 스냅샷을 라이브 DB 위로 바로 받지 않는다 — 0700 임시 디렉터리로 전체 전송(`rsync -I`: 크기·mtime 이 같아도
+ * 건너뛰지 않음)한 뒤, memory_restore 와 같은 복원 세션(restoreSqlcipherFromFile)이 원본 검증·다른 연결 거부·
+ * 복원 전 검증 스냅샷(secrets_pre-remote-restore_<ts>.db)·WAL 정리·원자 교체·사후 검증을 한다.
+ * 예전 구현은 main 원본 복사로 복원 전 백업을 만들고(WAL 커밋 누락) rsync 로 dbPath 를 직접 덮어써 stale -wal 을 남겼다.
  */
 export async function restoreFromRemote(snapshotName: string): Promise<{
   restoredFrom: string;
   localBackup: string | null;
   size: number;
 }> {
+  validateSnapshotName(snapshotName);
   const { host, path: remotePath } = getSshBackupConfig();
-  const dbPath = config.sqlcipher.dbPath;
-  const projectRoot = getProjectRoot();
-  const safetyDir = join(projectRoot, "data", "safety-backups");
 
   // SSH 연결 확인
   try {
@@ -648,29 +777,22 @@ export async function restoreFromRemote(snapshotName: string): Promise<{
     throw new Error(`원격 스냅샷을 찾을 수 없습니다: ${snapshotName}`);
   }
 
-  // 로컬 safety-backup 생성
-  let localBackup: string | null = null;
-  if (existsSync(dbPath)) {
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const backupName = `secrets_pre-remote-restore_${timestamp}.db`;
-    if (!existsSync(safetyDir)) {
-      await mkdir(safetyDir, { recursive: true });
-    }
-    const backupPath = join(safetyDir, backupName);
-    await copyFile(dbPath, backupPath);
-    localBackup = backupName;
-    info(`[SSH-BACKUP] 복원 전 로컬 백업 생성: ${backupName}`);
+  // 원격 스냅샷 → 0700 스테이징 (라이브 DB 는 복원 세션만 바꾼다)
+  const stagingDir = await mkdtemp(join(tmpdir(), "zime-remote-restore-"));
+  try {
+    const stagedSource = join(stagingDir, snapshotName);
+    await execAsync("rsync", ["-azI", `${host}:${remotePath}/snapshots/${snapshotName}`, stagedSource]);
+    /* 동적 import — 상단 import 줄 번호(scripts/smoke-extended.sh 의 backupService.ts 앵커)를 유지한다 */
+    const { restoreSqlcipherFromFile } = await import("./sqlcipherRestore.js");
+    const result = await restoreSqlcipherFromFile(stagedSource, { backupReason: "pre-remote-restore" });
+    const fileInfo = await stat(config.sqlcipher.dbPath);
+    info(`[SSH-BACKUP] 원격 스냅샷 복원 완료: ${snapshotName} (${fileInfo.size} bytes, ${result.rowCount}행)`);
+    return {
+      restoredFrom: snapshotName,
+      localBackup: result.preRestoreBackup,
+      size: fileInfo.size,
+    };
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true });
   }
-
-  // 원격 스냅샷 → 로컬 복원
-  await execAsync("rsync", ["-az", `${host}:${remotePath}/snapshots/${snapshotName}`, dbPath]);
-  const fileInfo = await stat(dbPath);
-
-  info(`[SSH-BACKUP] 원격 스냅샷 복원 완료: ${snapshotName} (${fileInfo.size} bytes)`);
-
-  return {
-    restoredFrom: snapshotName,
-    localBackup,
-    size: fileInfo.size,
-  };
 }

@@ -48,9 +48,6 @@ export type { MemorySummarizeInput } from "./memorySummarize.js";
 export { memoryBackupSchema, memoryBackup } from "./memoryBackup.js";
 export type { MemoryBackupInput } from "./memoryBackup.js";
 
-export { memoryObsidianSyncSchema, memoryObsidianSync } from "./memoryObsidianSync.js";
-export type { MemoryObsidianSyncInput } from "./memoryObsidianSync.js";
-
 export { memoryDownloadSchema, memoryDownload } from "./memoryDownload.js";
 
 export { memoryMigrateSchema, memoryMigrate } from "./memoryMigrate.js";

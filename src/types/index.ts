@@ -65,7 +65,10 @@ export interface MemoryPayload {
   parentId?: string;
   /** 연결된 메모리 ID 목록 — 명시적 관계를 표현한다 */
   relatedIds?: string[];
-  /** Obsidian vault 내 파일 경로 — 동기화 추적용 */
+  /**
+   * @deprecated wiki 기능 제거(2026-08-07)로 더 이상 기록되지 않으며,
+   * 기존 데이터 보존용으로만 남긴다. 신규 저장/수정에서는 값을 설정하지 않는다.
+   */
   obsidianPath?: string;
   /** 생성 일시 (ISO 8601) */
   createdAt: string;
@@ -87,6 +90,25 @@ export interface MemoryPayload {
   description?: string;
   /** 이미지 해상도 — images store 전용 */
   resolution?: { width: number; height: number };
+  /** 임베딩 프로바이더 — reindex/model drift 추적용 */
+  embed_provider?: string;
+  /** 임베딩 모델명 — reindex/model drift 추적용 */
+  embed_model?: string;
+  /** 임베딩 벡터 차원 — reindex/model drift 추적용 */
+  embed_dim?: number;
+  /** 마지막으로 실제 임베딩 벡터가 생성된 시각 (ISO 8601) */
+  embed_at?: string;
+  /** 임베딩 메타데이터 스키마 버전 */
+  embed_schema_version?: number;
+  /** 저장 문서 prefix의 SHA-256 — 벡터 공간 호환성 판정용 */
+  embed_document_prefix_hash?: string;
+  /** 검색 query prefix의 SHA-256 — 진단용 */
+  embed_query_prefix_hash?: string;
+  /** 벡터 후처리 계약 버전 */
+  embed_normalization?: string;
+  /** 현재 payload와 vector의 동기화 상태 */
+  embed_status?: "pending" | "synced" | "skipped" | "failed";
+  embed_revision?: string;
 }
 
 /** store 라우팅 결과의 공통 형태 */

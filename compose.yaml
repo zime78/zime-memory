@@ -1,0 +1,58 @@
+name: zime-memory-cli
+
+services:
+  api:
+    image: "${COMPOSE_PROJECT_NAME}-runtime:4.1.1"
+    build: .
+    init: true
+    stop_grace_period: 60s
+    environment:
+      QDRANT_URL: http://127.0.0.1:6333
+      QDRANT_INIT_FILE_PATH: /app/data/.qdrant-initialized
+      QDRANT__SERVICE__HOST: 127.0.0.1
+      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT__STORAGE__STORAGE_PATH: /app/data/qdrant
+      QDRANT__STORAGE__SNAPSHOTS_PATH: /app/data/qdrant-snapshots
+      COLLECTION_NAME: "${ZIME_PUBLIC_COLLECTION:-memories}"
+      EMBEDDING_PROVIDER: "${ZIME_PUBLIC_EMBEDDINGS:-local}"
+      LOCAL_EMBEDDING_MODEL: "${ZIME_PUBLIC_LOCAL_MODEL:-Xenova/all-MiniLM-L6-v2}"
+      EMBEDDING_BASE_URL: "${ZIME_PUBLIC_EMBEDDING_URL:-http://host.docker.internal:11434/v1}"
+      EMBEDDING_MODEL: "${ZIME_PUBLIC_EMBEDDING_MODEL:-bge-m3}"
+      EMBEDDING_API_KEY: "${ZIME_PUBLIC_EMBEDDING_API_KEY:-}"
+      EMBEDDING_DIMENSIONS: "${ZIME_PUBLIC_EMBEDDING_DIMENSIONS:-384}"
+      ZIME_API_KEY: "${ZIME_PUBLIC_API_KEY:?Run ./zime-memory up first}"
+      ZIME_API_HOST: 0.0.0.0
+      ZIME_DAEMON_DISABLED: "true"
+      ZIME_JOB_QUEUE_DIR: /app/data/queue
+      ZIME_WAIT_SYNC_TIMEOUT_MS: "150000"
+      ZIME_SAFETY_BACKUP_DIR: /app/data/safety-api
+      SQLCIPHER_DB_PATH: /app/data/secrets.db
+      ZIME_ENCRYPTION_KEY: "${ZIME_PUBLIC_DB_KEY:?Run ./zime-memory up first}"
+      JIRA_MEM_ENABLED: "false"
+      VAULTWARDEN_ENABLED: "false"
+      ZIME_EMBEDDING_CACHE_DIR: /app/data/models
+    ports:
+      - "127.0.0.1:${ZIME_PUBLIC_PORT:-17330}:7330"
+    volumes:
+      - memory_data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const {statSync} = require('node:fs');
+          if (Date.now() - statSync(process.env.ZIME_JOB_QUEUE_DIR + '/heartbeat.json').mtimeMs > 30000) process.exit(1);
+          Promise.all([
+            fetch('http://127.0.0.1:7330/health', {headers: {Authorization: 'Bearer ' + process.env.ZIME_API_KEY}}),
+            fetch('http://127.0.0.1:6333/readyz')
+          ])
+            .then(responses => process.exit(responses.every(response => response.ok) ? 0 : 1))
+            .catch(() => process.exit(1));
+      start_period: 180s
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  memory_data:

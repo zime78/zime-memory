@@ -1,6 +1,6 @@
 /**
  * 헬스 체크 서비스
- * Qdrant와 Ollama 서비스의 연결 상태를 확인한다.
+ * Qdrant와 선택된 임베딩 프로바이더(openai/local/off)의 연결 상태를 확인한다.
  * 최대 3회 재시도하며, 각 재시도 사이에 2초 대기한다.
  * MinIO와 SQLCipher는 선택적 서비스로 별도 확인한다.
  */
@@ -44,51 +44,37 @@ async function checkQdrant(): Promise<{ ok: boolean; message: string }> {
   }
 }
 
-/**
- * Ollama 서비스의 연결 상태와 임베딩 모델 존재 여부를 확인한다.
- * GET /api/tags 엔드포인트를 호출하여 모델 목록에서 설정된 모델을 찾는다.
- */
-async function checkOllama(): Promise<{ ok: boolean; message: string }> {
+/** 활성 임베딩 프로바이더(openai/local)의 준비 상태를 확인한다. */
+async function checkEmbeddingProvider(): Promise<{ ok: boolean; message: string }> {
   try {
-    const response = await fetch(`${config.ollama.url}/api/tags`);
-    if (!response.ok) {
-      return {
-        ok: false,
-        message: `Ollama 응답 오류 (HTTP ${response.status})`,
-      };
-    }
-
-    const data = (await response.json()) as {
-      models?: Array<{ name: string }>;
-    };
-    const models = data.models || [];
-    const modelExists = models.some(
-      (m) =>
-        m.name === config.ollama.model ||
-        m.name === `${config.ollama.model}:latest`
-    );
-
-    if (modelExists) {
+    const provider = await getProvider();
+    const available = await provider.isAvailable();
+    if (available) {
       return {
         ok: true,
-        message: `Ollama 연결 성공 (모델: ${config.ollama.model})`,
+        message:
+          config.embedding.provider === "openai"
+            ? `OpenAI 호환 임베딩 연결 성공 (모델: ${config.embedding.model})`
+            : `로컬 임베딩 사용 가능 (모델: ${config.embedding.localModel})`,
       };
     }
-
     return {
       ok: false,
-      message: `Ollama에 모델 "${config.ollama.model}"이(가) 없습니다. "ollama pull ${config.ollama.model}" 명령으로 설치하세요.`,
+      message:
+        config.embedding.provider === "openai"
+          ? `OpenAI 호환 임베딩 서버에서 모델 "${config.embedding.model}"을 찾지 못했습니다.`
+          : "@huggingface/transformers 패키지 또는 로컬 모델을 사용할 수 없습니다.",
     };
   } catch (err) {
     return {
       ok: false,
-      message: `Ollama 연결 실패: ${err instanceof Error ? err.message : String(err)}`,
+      message: `임베딩 프로바이더 확인 실패: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }
 
 /**
- * Qdrant와 Ollama의 연결 상태를 확인한다.
+ * Qdrant와 임베딩 프로바이더의 연결 상태를 확인한다.
  * 실패 시 최대 3회까지 2초 간격으로 재시도한다.
  * MinIO와 SQLCipher는 선택적 서비스로 재시도 루프 밖에서 별도 확인한다.
  *
@@ -97,46 +83,34 @@ async function checkOllama(): Promise<{ ok: boolean; message: string }> {
  */
 export async function checkHealth(): Promise<{
   qdrant: string;
-  ollama: string;
+  embedding: string;
   minio: string;
   sqlcipher: string;
 }> {
   let lastQdrantResult = { ok: false, message: "" };
-  let lastOllamaResult = { ok: false, message: "" };
+  let lastEmbeddingResult = { ok: false, message: "" };
 
-  // 임베딩 프로바이더에 따라 Ollama 헬스체크를 조건부 실행한다
+  // off 모드는 외부 호출 없이 즉시 정상 처리하고, openai/local 만 실제 확인한다
   const embeddingProvider = config.embedding.provider;
-  const needsOllamaCheck = embeddingProvider === "ollama";
+  const needsEmbeddingCheck =
+    embeddingProvider === "openai" || embeddingProvider === "local";
 
-  if (!needsOllamaCheck) {
-    if (embeddingProvider === "off") {
-      lastOllamaResult = { ok: true, message: "임베딩 비활성 (off 모드)" };
-    } else if (embeddingProvider === "local") {
-      // local 모드: @huggingface/transformers 모듈 존재 여부 확인
-      try {
-        const provider = await getProvider();
-        const available = await provider.isAvailable();
-        lastOllamaResult = available
-          ? { ok: true, message: `로컬 임베딩 (${config.embedding.localModel})` }
-          : { ok: false, message: "@huggingface/transformers 패키지 미설치" };
-      } catch {
-        lastOllamaResult = { ok: false, message: "로컬 임베딩 프로바이더 초기화 실패" };
-      }
-    }
+  if (embeddingProvider === "off") {
+    lastEmbeddingResult = { ok: true, message: "임베딩 비활성 (off 모드)" };
   }
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     info(`헬스 체크 시도 ${attempt}/${MAX_RETRIES}...`);
 
     const checks: Promise<{ ok: boolean; message: string }>[] = [checkQdrant()];
-    if (needsOllamaCheck) checks.push(checkOllama());
+    if (needsEmbeddingCheck) checks.push(checkEmbeddingProvider());
 
-    const [qdrantResult, ollamaResult] = await Promise.all(checks);
+    const [qdrantResult, embeddingResult] = await Promise.all(checks);
 
     lastQdrantResult = qdrantResult;
-    if (ollamaResult) lastOllamaResult = ollamaResult;
+    if (embeddingResult) lastEmbeddingResult = embeddingResult;
 
-    const allOk = lastQdrantResult.ok && lastOllamaResult.ok;
+    const allOk = lastQdrantResult.ok && lastEmbeddingResult.ok;
     if (allOk) {
       info("모든 서비스 정상 연결 확인");
       break;
@@ -144,7 +118,7 @@ export async function checkHealth(): Promise<{
 
     if (attempt < MAX_RETRIES) {
       if (!lastQdrantResult.ok) warn(`Qdrant: ${lastQdrantResult.message}`);
-      if (needsOllamaCheck && !lastOllamaResult.ok) warn(`Ollama: ${lastOllamaResult.message}`);
+      if (!lastEmbeddingResult.ok) warn(`임베딩: ${lastEmbeddingResult.message}`);
       warn(`${RETRY_DELAY_MS}ms 후 재시도합니다...`);
       await sleep(RETRY_DELAY_MS);
     }
@@ -154,8 +128,8 @@ export async function checkHealth(): Promise<{
   if (!lastQdrantResult.ok) {
     logError(`Qdrant 연결 실패: ${lastQdrantResult.message}`);
   }
-  if (needsOllamaCheck && !lastOllamaResult.ok) {
-    logError(`Ollama 연결 실패: ${lastOllamaResult.message}`);
+  if (!lastEmbeddingResult.ok) {
+    logError(`임베딩 연결 실패: ${lastEmbeddingResult.message}`);
   }
 
   // MinIO와 SQLCipher는 선택적 서비스이므로 재시도 없이 단순 확인한다
@@ -179,7 +153,8 @@ export async function checkHealth(): Promise<{
   // (도구 호출 시점에 다시 연결을 시도할 수 있으므로 치명적 에러로 처리하지 않음)
   return {
     qdrant: lastQdrantResult.message,
-    ollama: lastOllamaResult.message,
+    // 임베딩 프로바이더(openai/local/off) 상태. 레거시 임베딩 키는 2026-09-07 `embedding` 으로 대체됐다.
+    embedding: lastEmbeddingResult.message,
     minio: minioMessage,
     sqlcipher: sqlcipherMessage,
   };
