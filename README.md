@@ -11,6 +11,8 @@ REST API, 임베딩 워커, Qdrant는 Docker 컨테이너 하나에서 실행됩
 | [로컬 Docker 설치](#로컬-docker-설치) | 내 작업 컴퓨터 | Docker를 시작하고 내장 CLI 사용 |
 | [별도 서버와 클라이언트](#별도-서버-설치) | SSH로 접속할 수 있는 서버 | [Node.js CLI 설치 후 SSH로 연결](#클라이언트-설치와-서버-연결) |
 
+[서버 구성](#서버-구성) · [앱과 서버의 통신 흐름](#앱과-서버의-통신-흐름) · [파일 구조](#파일-구조)
+
 ## 로컬 Docker 설치
 
 작업 컴퓨터에 Git, Docker와 Docker Compose, Bash, OpenSSL이 필요합니다. macOS에서는 Docker Desktop을 먼저 실행하세요. CLI도 컨테이너 안에서 실행되므로 작업 컴퓨터에 Node.js를 설치할 필요가 없습니다.
@@ -97,6 +99,118 @@ export ZIME_MEMORY_CLI="$HOME/zime-memory-client/dist/cli/main.js"
 2. Codex에 “`ZIME_MEMORY_CLI`로 CSV 내보내기에 쓰기로 한 인코딩을 찾아줘”라고 요청합니다. 결과의 ID로 원문도 확인할 수 있습니다.
 
 공통 스킬은 내려받은 저장소의 [.agents/skills/zime-memory/SKILL.md](.agents/skills/zime-memory/SKILL.md)에 있습니다. 현재 작업 폴더에서 스킬을 자동으로 읽지 않으면 에이전트에 설치 폴더의 `SKILL.md` 경로를 알려 주세요.
+
+## 서버 구성
+
+공개판은 Docker 컨테이너 하나에 REST API, 임베딩 워커, Qdrant를 실행합니다. 기본 설정에서는 호스트의 `127.0.0.1:17330`이 컨테이너의 API 포트 `7330`으로 연결됩니다. Qdrant는 컨테이너 내부의 `127.0.0.1:6333`에서 요청을 받습니다.
+
+```mermaid
+flowchart TB
+    Host["서버 호스트 · 기본 127.0.0.1:17330"]
+    subgraph Container["zime-memory Docker 컨테이너"]
+        API["REST API · 7330"]
+        Queue[("SQLite 작업 큐")]
+        Worker["임베딩 워커"]
+        Qdrant[("Qdrant · 127.0.0.1:6333")]
+        API -->|"메모 저장·검색"| Qdrant
+        API -->|"재임베딩 작업 등록"| Queue
+        Queue -->|"대기 작업 가져오기"| Worker
+        Worker -->|"벡터와 상태 갱신"| Qdrant
+    end
+    Host --> API
+```
+
+[서버 시작 스크립트](scripts/start-public-stack.mjs)가 Qdrant, 워커, API 순서로 준비 상태를 확인하며 띄웁니다. 메모 저장소와 작업 큐, 기본 로컬 임베딩 모델 캐시는 [Docker 볼륨](compose.yaml) `memory_data`를 공유합니다.
+
+## 앱과 서버의 통신 흐름
+
+Claude Code나 Codex 같은 에이전트 앱은 스킬에 따라 CLI를 실행합니다. [CLI의 HTTP 클라이언트](src/cli/remoteClient.ts)는 인자를 JSON으로 보내고 `Authorization: Bearer <API 키>` 헤더를 붙입니다. [API](src/api/server.ts)는 키를 검증한 뒤 [도구 라우트](src/api/routes/tools.ts)에서 요청 인자를 확인합니다.
+
+| 설치 방식 | CLI에서 API까지 |
+| --- | --- |
+| 로컬 Docker | 호스트의 `./zime-memory`가 `docker compose exec`로 컨테이너 안의 CLI를 실행합니다. CLI는 컨테이너 내부의 `127.0.0.1:7330`으로 요청합니다. |
+| 별도 서버 | 위 SSH 예시에서 작업 컴퓨터의 Node.js CLI는 `127.0.0.1:27330`으로 요청합니다. SSH 터널이 서버 호스트의 `127.0.0.1:17330`으로 전달하고 Docker가 API의 `7330`으로 연결합니다. |
+
+아래는 `save --compact --wait-sync`로 저장한 메모의 임베딩이 정상 완료되고, 다음 질문에서 그 메모를 찾는 예시입니다.
+
+```mermaid
+sequenceDiagram
+    participant Agent as 에이전트 앱
+    participant CLI as zime-memory CLI
+    participant API as REST API
+    participant Queue as 작업 큐
+    participant Worker as 워커
+    participant DB as Qdrant
+
+    Agent->>CLI: 작업 결정 저장 요청
+    CLI->>API: POST /tools/memory_save
+    API->>DB: 본문 저장, 임베딩 대기
+    API->>Queue: 임베딩 작업 등록
+    API->>Queue: 작업 결과 대기
+    Worker->>Queue: 대기 작업 가져오기
+    Worker->>Worker: 본문 임베딩 생성
+    Worker->>DB: 벡터와 완료 상태 저장
+    Worker->>Queue: 작업 완료 기록
+    Queue-->>API: 작업 완료 조회 결과
+    API-->>CLI: 메모 ID와 임베딩 상태
+    CLI-->>Agent: 저장 결과
+    Agent->>CLI: 다른 표현으로 검색 요청
+    CLI->>API: POST /tools/memory_search
+    API->>API: 검색 문장을 벡터로 변환
+    API->>DB: 유사한 벡터 검색
+    DB-->>API: 메모 ID와 일치 결과
+    API-->>CLI: 검색 결과
+    CLI-->>Agent: 검색 결과
+```
+
+`reembedStatus`가 `synced`이면 의미 검색용 벡터가 반영됐습니다. 다른 에이전트도 같은 서버로 연결하면 이 메모를 찾을 수 있습니다.
+
+## 파일 구조
+
+공개판의 설치·통신 경로에서 사용하는 주요 파일입니다.
+
+```text
+zime-memory/
+├── Dockerfile                              # 단일 컨테이너 이미지 빌드
+├── compose.yaml                            # 포트, 볼륨, 환경변수
+├── zime-memory                             # 로컬 설치와 Docker CLI 실행
+├── package.json                            # Node.js 빌드 및 CLI 진입점
+├── .agents/skills/zime-memory/SKILL.md      # 공통 에이전트 스킬
+├── .claude/skills/zime-memory               # 공통 스킬을 가리키는 링크
+├── scripts/
+│   ├── start-public-stack.mjs              # Qdrant·워커·API 시작과 종료
+│   ├── start-public-worker.sh              # 모델 준비와 워커 시작
+│   └── smoke-public.py                     # 공개 Docker 설치 통합 검사
+├── src/
+│   ├── cli/
+│   │   ├── main.ts                         # 명령행 진입점
+│   │   ├── remoteClient.ts                 # HTTP 요청과 응답 처리
+│   │   └── daemon.ts                       # 워커와 임베딩 작업 처리
+│   ├── api/
+│   │   ├── server.ts                       # HTTP 서버 진입점
+│   │   ├── middleware/auth.ts              # Bearer 키 검증
+│   │   └── routes/tools.ts                 # 도구 요청 검증 및 실행
+│   ├── services/
+│   │   ├── embeddingService.ts             # 임베딩 모델 선택과 호출
+│   │   ├── jobQueue.ts                     # SQLite 작업 큐
+│   │   └── qdrantService.ts                # Qdrant 읽기·쓰기
+│   └── tools/
+│       ├── registry.ts                    # API·CLI 공통 도구 목록
+│       ├── memorySave.ts                   # 메모 저장
+│       └── memorySearch.ts                 # 의미 검색
+└── test/                                   # CLI, API, 큐 회귀 테스트
+```
+
+`npm run build`는 클라이언트 실행 파일 `dist/cli/main.js`를 생성합니다. 서버의 설치 폴더에는 최초 실행 때 `.zime-memory.env`가 만들어집니다. 컨테이너에서 볼륨에 저장하는 주요 데이터 경로는 다음과 같습니다.
+
+```text
+/app/data/
+├── qdrant/              # 텍스트 메모와 벡터
+├── queue/               # jobs.sqlite와 워커 상태
+├── models/              # 로컬 임베딩 모델 캐시
+├── qdrant-snapshots/    # Qdrant 스냅샷
+└── secrets.db           # SQLCipher 데이터베이스
+```
 
 ## 임베딩 모델 선택
 
