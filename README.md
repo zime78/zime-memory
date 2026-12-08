@@ -1,33 +1,91 @@
 # zime-memory
 
-Claude Code에서 저장한 작업 결정이나 참고 자료를 Codex처럼 다른 도구에서도 다시 찾을 수 있는 개인 메모리입니다. 터미널에서 텍스트를 저장하고, 원래 문장과 다른 표현으로 의미 검색을 할 수 있습니다.
+**AI 도구를 바꿔도 작업 기록은 이어집니다.**
 
-REST API, 임베딩 워커, Qdrant는 Docker 컨테이너 하나에서 실행됩니다. CLI는 같은 컴퓨터에서 실행하거나 별도 서버의 API에 연결할 수 있습니다.
+Claude Code에서 정한 프로젝트 규칙을 Codex에서 다시 설명해야 할 때가 있죠. zime-memory는 내가 저장한 결정과 참고 메모를 여러 AI 도구에서 다시 찾을 수 있게 해 주는 오픈소스 도구입니다. 내 컴퓨터에서 Docker로 실행하고, 평소 쓰는 AI 도구에 저장이나 검색을 부탁할 수 있습니다.
+
+[공개 릴리스 v4.1.1](https://github.com/zime78/zime-memory/releases/tag/v4.1.1) · [별도 서버에 설치](#별도-서버-설치)
 
 ## 시작하기
 
-| 설치 방식 | 서버가 실행되는 곳 | 작업 컴퓨터에서 할 일 |
-| --- | --- | --- |
-| [로컬 Docker 설치](#로컬-docker-설치) | 내 작업 컴퓨터 | Docker를 시작하고 내장 CLI 사용 |
-| [별도 서버와 클라이언트](#별도-서버-설치) | SSH로 접속할 수 있는 서버 | [Node.js CLI 설치 후 SSH로 연결](#클라이언트-설치와-서버-연결) |
+### 로컬 Docker 설치
 
-[서버 구성](#서버-구성) · [앱과 서버의 통신 흐름](#앱과-서버의-통신-흐름) · [파일 구조](#파일-구조)
+내 컴퓨터 한 대에서 먼저 써볼 때 이 방법으로 시작하세요. Git, Bash, OpenSSL, Docker와 Docker Compose가 필요합니다. macOS에서는 [Docker Desktop](https://docs.docker.com/desktop/)을 설치하고 실행하세요.
 
-## 로컬 Docker 설치
-
-작업 컴퓨터에 Git, Docker와 Docker Compose, Bash, OpenSSL이 필요합니다. macOS에서는 Docker Desktop을 먼저 실행하세요. CLI도 컨테이너 안에서 실행되므로 작업 컴퓨터에 Node.js를 설치할 필요가 없습니다.
+터미널에서 아래 명령을 실행합니다.
 
 ```sh
 git clone https://github.com/zime78/zime-memory.git "$HOME/zime-memory-v4"
 cd "$HOME/zime-memory-v4"
 ./zime-memory up
+```
+
+첫 실행에는 컨테이너 이미지를 빌드하고 검색용 모델을 내려받습니다. 설치가 끝나면 같은 터미널에서 연결을 확인하세요.
+
+```sh
 export ZIME_MEMORY_CLI="$PWD/zime-memory"
 "$ZIME_MEMORY_CLI" --json count --store general
 ```
 
-첫 실행에는 이미지를 빌드하고 로컬 임베딩 모델을 다운로드합니다. `count` 응답의 `total`에 메모 개수가 표시되면 [메모 저장과 검색](#메모-저장과-검색)을 시작할 수 있습니다.
+응답에 `total`이 표시되면 준비된 상태입니다. 처음 설치했다면 `0`이면 정상입니다. 이제 [첫 메모 저장과 검색](#메모-저장과-검색)을 따라 해보세요.
+
+## 메모 저장과 검색
+
+### 여러 에이전트에서 같이 쓰기
+
+Claude Code와 Codex를 시작하기 전에 각 터미널에서 같은 메모리 연결 설정을 사용하세요. 로컬 설치 후 새 터미널을 열었다면 `export ZIME_MEMORY_CLI="$HOME/zime-memory-v4/zime-memory"`를 실행합니다. 설치 위치를 바꿨다면 경로도 맞추세요. 별도 서버를 쓴다면 [클라이언트 연결 설정](#클라이언트-설치와-서버-연결)을 각 터미널에 적용하세요.
+
+**1. Claude Code에 프로젝트 결정 저장을 부탁합니다.**
+
+> ZIME_MEMORY_CLI를 써서 “For CSV exports, use UTF-8 so accented characters display correctly.”를 프로젝트 메모로 저장해 줘. `--compact --wait-sync`를 사용하고 `reembedStatus`가 `synced`인지 확인해 줘.
+
+**2. Codex에서 같은 결정을 다른 문장으로 찾아봅니다.**
+
+> ZIME_MEMORY_CLI로 “What encoding should the spreadsheet export use for accented text?”를 검색해 줘.
+
+검색 결과에 UTF-8을 쓰기로 한 메모가 나오면 성공입니다. 같은 방식으로 다음 세션에서 다시 쓸 빌드 명령, 해결한 오류와 그 원인, 참고 링크도 남길 수 있습니다.
+
+공통 스킬은 [`SKILL.md`](.agents/skills/zime-memory/SKILL.md)에 있습니다. 에이전트가 스킬을 자동으로 읽지 않으면 설치한 저장소의 이 파일 경로를 알려 주세요. 셸 명령을 실행할 수 있는 다른 에이전트에도 같은 CLI를 연결할 수 있습니다.
+
+<details>
+<summary>AI 도구 없이 터미널에서 저장하고 검색하기</summary>
+
+```sh
+"$ZIME_MEMORY_CLI" --json save --compact --wait-sync \
+  --content "For CSV exports, use UTF-8 so accented characters display correctly."
+"$ZIME_MEMORY_CLI" --json search \
+  --query "What encoding should the spreadsheet export use for accented text?"
+```
+
+저장 결과의 `reembedStatus`가 `synced`이면 의미 검색에도 반영된 상태입니다. 검색 결과에서 얻은 ID로 원문을 조회하거나 필요한 메모를 삭제할 수 있습니다. 아래 명령의 `MEMORY_ID`를 실제 ID로 바꾸세요.
+
+```sh
+"$ZIME_MEMORY_CLI" --json get MEMORY_ID
+```
+
+삭제가 필요하면 같은 ID로 `"$ZIME_MEMORY_CLI" --json delete MEMORY_ID`를 실행합니다.
+
+</details>
+
+## 막혔을 때
+
+| 상황 | 확인할 것 |
+| --- | --- |
+| 첫 실행이 오래 걸려요 | 이미지를 빌드하고 모델을 받는 중일 수 있습니다. 설치가 끝난 뒤 `./zime-memory ps`로 상태를 확인하세요. |
+| Docker에 연결할 수 없어요 | Docker Desktop 또는 서버의 Docker 엔진이 실행 중인지, `docker compose version`이 동작하는지 확인하세요. |
+| 새 터미널이나 AI 도구가 CLI를 못 찾아요 | 설치 폴더의 실행 파일을 가리키는 `ZIME_MEMORY_CLI`를 설정한 터미널에서 AI 도구를 시작하세요. |
+| 별도 서버에 접속할 수 없어요 | SSH 터널을 연 터미널이 살아 있는지 확인하세요. 다른 터미널의 `ZIME_API_URL`에는 터널의 클라이언트 포트를 지정합니다. |
+| 서버 포트가 이미 사용 중이에요 | 설치 폴더의 `.zime-memory.env`에 `ZIME_PUBLIC_PORT=17331`을 설정하고 `./zime-memory up`을 실행하세요. SSH 터널을 쓴다면 `-L` 오른쪽의 서버 포트도 바꿉니다. |
+| 방금 저장한 메모가 검색에 안 나와요 | 저장 응답의 `reembedStatus`가 `synced`인지 확인하세요. 두 AI 도구가 같은 설치나 서버를 사용 중인지도 확인하세요. |
+
+설치를 멈추려면 설치 폴더에서 `./zime-memory down`을 실행하세요. Docker 볼륨에 보관된 메모는 다시 시작하면 이어서 사용할 수 있습니다.
 
 ## 별도 서버 설치
+
+여러 작업 컴퓨터에서 개인 메모를 이어 쓰려면 SSH로 접속할 수 있는 서버에서 Docker를 실행하세요. 서버를 설치한 후 [클라이언트 연결](#클라이언트-설치와-서버-연결)까지 설정합니다.
+
+<details>
+<summary>서버에서 실행할 명령</summary>
 
 서버에 Git, Docker와 Docker Compose, Bash, OpenSSL이 필요합니다. 클라이언트가 접속할 SSH 계정은 로컬 포트 전달을 사용할 수 있어야 합니다. 이 계정으로 서버에서 아래 명령을 실행하세요.
 
@@ -40,7 +98,12 @@ cd "$HOME/zime-memory-v4"
 
 서버에서 API는 `127.0.0.1:17330`으로 열립니다. 첫 실행 시 설치 폴더의 `.zime-memory.env`에 API 인증 키와 저장소 키가 생성됩니다. 아래 절에서 SSH 터널로 이 API에 접속합니다.
 
+</details>
+
 ## 클라이언트 설치와 서버 연결
+
+<details>
+<summary>Node.js CLI 설치와 SSH 터널 설정</summary>
 
 작업 컴퓨터에 Git, Node.js 26과 npm, OpenSSH 클라이언트가 필요합니다. Docker는 별도 서버에서 실행합니다.
 
@@ -73,34 +136,12 @@ export ZIME_MEMORY_CLI="$HOME/zime-memory-client/dist/cli/main.js"
 
 왼쪽의 `27330`은 클라이언트 포트이고 오른쪽의 `17330`은 서버 포트입니다. 클라이언트 포트를 바꾸면 `ZIME_API_URL`도 같은 값으로 설정하세요. `count` 응답에 `total`이 표시되면 연결이 완료된 것입니다.
 
-## 메모 저장과 검색
-
-두 설치 방식 모두 설정한 `ZIME_MEMORY_CLI`로 아래 명령을 실행합니다.
-
-```sh
-"$ZIME_MEMORY_CLI" --json save --compact --wait-sync \
-  --content "For CSV exports, use UTF-8 so accented characters display correctly."
-"$ZIME_MEMORY_CLI" --json search \
-  --query "What encoding should the spreadsheet export use for accented text?"
-```
-
-`save` 응답의 `reembedStatus`가 `synced`이면 의미 검색에 쓸 임베딩까지 반영됐습니다. 검색 결과의 ID로 원문을 조회하거나 메모를 삭제할 수 있습니다.
-
-```sh
-"$ZIME_MEMORY_CLI" --json get MEMORY_ID
-"$ZIME_MEMORY_CLI" --json delete MEMORY_ID
-```
-
-### 여러 에이전트에서 같이 쓰기
-
-접속 환경변수를 설정한 터미널에서 에이전트를 시작하세요. 프로젝트 폴더가 달라도 같은 `ZIME_MEMORY_CLI`를 사용하고, 별도 서버에서는 접속 환경변수와 SSH 터널도 공유합니다.
-
-1. Claude Code에 “`ZIME_MEMORY_CLI`로 ‘CSV exports should use UTF-8’을 프로젝트 메모에 저장해 줘”라고 요청합니다.
-2. Codex에 “`ZIME_MEMORY_CLI`로 CSV 내보내기에 쓰기로 한 인코딩을 찾아줘”라고 요청합니다. 결과의 ID로 원문도 확인할 수 있습니다.
-
-공통 스킬은 내려받은 저장소의 [.agents/skills/zime-memory/SKILL.md](.agents/skills/zime-memory/SKILL.md)에 있습니다. 현재 작업 폴더에서 스킬을 자동으로 읽지 않으면 에이전트에 설치 폴더의 `SKILL.md` 경로를 알려 주세요.
+</details>
 
 ## 서버 구성
+
+<details>
+<summary>Docker 구성도와 볼륨 보기</summary>
 
 공개판은 Docker 컨테이너 하나에 REST API, 임베딩 워커, Qdrant를 실행합니다. 기본 설정에서는 호스트의 `127.0.0.1:17330`이 컨테이너의 API 포트 `7330`으로 연결됩니다. Qdrant는 컨테이너 내부의 `127.0.0.1:6333`에서 요청을 받습니다.
 
@@ -122,7 +163,12 @@ flowchart TB
 
 [서버 시작 스크립트](scripts/start-public-stack.mjs)가 Qdrant, 워커, API 순서로 준비 상태를 확인하며 띄웁니다. 메모 저장소와 작업 큐, 기본 로컬 임베딩 모델 캐시는 [Docker 볼륨](compose.yaml) `memory_data`를 공유합니다.
 
+</details>
+
 ## 앱과 서버의 통신 흐름
+
+<details>
+<summary>REST API와 저장·검색 순서 보기</summary>
 
 Claude Code나 Codex 같은 에이전트 앱은 스킬에 따라 CLI를 실행합니다. [CLI의 HTTP 클라이언트](src/cli/remoteClient.ts)는 인자를 JSON으로 보내고 `Authorization: Bearer <API 키>` 헤더를 붙입니다. [API](src/api/server.ts)는 키를 검증한 뒤 [도구 라우트](src/api/routes/tools.ts)에서 요청 인자를 확인합니다.
 
@@ -165,7 +211,12 @@ sequenceDiagram
 
 `reembedStatus`가 `synced`이면 의미 검색용 벡터가 반영됐습니다. 다른 에이전트도 같은 서버로 연결하면 이 메모를 찾을 수 있습니다.
 
+</details>
+
 ## 파일 구조
+
+<details>
+<summary>공개 코드와 실행 데이터 경로 보기</summary>
 
 공개판의 설치·통신 경로에서 사용하는 주요 파일입니다.
 
@@ -212,13 +263,23 @@ zime-memory/
 └── secrets.db           # SQLCipher 데이터베이스
 ```
 
+</details>
+
 ## 임베딩 모델 선택
+
+<details>
+<summary>로컬 모델과 OpenAI 호환 모델 설정 보기</summary>
 
 Claude, Codex, Gemini 계열 등 대화·코딩 모델은 각 도구에서 선택합니다. 같은 CLI를 쓰는 도구는 같은 API와 메모리를 공유합니다. 검색용 모델은 서버에서 별도로 설정합니다.
 
 기본은 별도 API 키가 필요 없는 로컬 모델입니다. OpenAI 호환 임베딩 서버를 쓰려면 최초 실행 뒤 생성된 `.zime-memory.env`에 `ZIME_PUBLIC_EMBEDDINGS=openai`, 컨테이너에서 도달 가능한 `ZIME_PUBLIC_EMBEDDING_URL`, `ZIME_PUBLIC_EMBEDDING_MODEL`, `ZIME_PUBLIC_EMBEDDING_DIMENSIONS`를 설정하세요. 제공자가 요구하면 `ZIME_PUBLIC_EMBEDDING_API_KEY`도 입력합니다. 모델이나 차원이 달라지면 `ZIME_PUBLIC_COLLECTION`에 별도 컬렉션 이름을 지정하고 `./zime-memory up`을 다시 실행하세요.
 
+</details>
+
 ## 서버 상태와 데이터
+
+<details>
+<summary>상태 확인, 중지, 백업 명령 보기</summary>
 
 Docker를 실행하는 컴퓨터의 설치 폴더에서 서버 상태를 확인하거나 서비스를 멈춥니다.
 
@@ -231,7 +292,7 @@ Docker를 실행하는 컴퓨터의 설치 폴더에서 서버 상태를 확인�
 
 텍스트 메모의 Qdrant 스냅샷은 `./zime-memory cli backup`으로 만듭니다. 기본 설치에서 이 백업은 수동으로 실행합니다.
 
-서버의 기본 포트가 사용 중이면 `.zime-memory.env`에 `ZIME_PUBLIC_PORT=17331`을 설정하고 `./zime-memory up`을 실행하세요. SSH 터널을 쓰는 클라이언트는 `-L` 오른쪽의 서버 포트도 이 값에 맞춥니다.
+</details>
 
 ## 버전 안내
 
