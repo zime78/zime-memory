@@ -120,6 +120,9 @@ const envSchema = z.object({
   ZIME_DAEMON_SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().optional().default(30000),
   ZIME_DAEMON_LOCK_STALE_MS: z.coerce.number().int().optional().default(30000),
 
+  /** 공개 Docker 파일 저장 위치. 미설정 시 기존 MinIO 설정을 사용한다. */
+  ZIME_LOCAL_OBJECT_DIR: z.string().trim().min(1).optional(),
+
   /** MinIO 오브젝트 스토리지 */
   MINIO_ENDPOINT: z.string().optional().default("localhost"),
   MINIO_PORT: z.coerce.number().optional().default(9000),
@@ -279,6 +282,7 @@ export const config = {
 
   /** MinIO 오브젝트 스토리지 연결 설정 (이미지/파일 바이너리 저장) */
   minio: {
+    localObjectDir: env.ZIME_LOCAL_OBJECT_DIR,
     /** MinIO 엔드포인트 (호스트명, 프로토콜 제외) */
     endPoint: env.MINIO_ENDPOINT,
     /** MinIO 포트 */

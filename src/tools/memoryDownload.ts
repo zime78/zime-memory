@@ -1,7 +1,7 @@
 /**
  * memory_download 도구
  * images/files store의 바이너리를 다운로드한다.
- * presigned URL 또는 base64 인코딩된 데이터를 반환한다.
+ * 원본 정보 또는 base64 인코딩된 데이터를 반환한다.
  */
 
 import { z } from "zod";
@@ -18,8 +18,8 @@ export const memoryDownloadSchema = z.object({
   /** 저장소 타입 (images 또는 files만 가능) */
   store: z.enum(["images", "files"]),
   /**
-   * presigned URL만 반환할지 여부 (기본: true, false면 base64 데이터 반환).
-   * 원격 모드 CLI 는 이 값을 명시하지 않으면 false 로 보낸다(D1 — presigned URL 호스트가 서버 내부 MinIO 라 원격에서 못 연다, adapter.ts).
+   * 원본 정보만 반환할지 여부 (기본: true, MinIO에서는 presigned URL 포함).
+   * 원격 CLI는 기본으로 원본 크기를 먼저 확인하고 base64 데이터를 받는다.
    */
   urlOnly: z.boolean().default(true),
 });
@@ -28,7 +28,7 @@ export type MemoryDownloadInput = z.infer<typeof memoryDownloadSchema>;
 
 /**
  * images/files store의 바이너리를 다운로드한다.
- * Qdrant에서 메타데이터를 조회한 뒤 MinIO에서 파일을 가져온다.
+ * Qdrant에서 메타데이터를 조회한 뒤 활성 오브젝트 저장소에서 파일을 가져온다.
  */
 export async function memoryDownload(args: MemoryDownloadInput) {
   /* C3 fix: MinIO 가용성 가드 (CLI 단일 호출에서는 bootstrap init 이 없으므로 lazy-init) */
@@ -59,7 +59,7 @@ export async function memoryDownload(args: MemoryDownloadInput) {
   }
 
   if (args.urlOnly) {
-    /* presigned URL만 반환 */
+    /* URL을 제공하지 않는 로컬 저장소도 원격 CLI의 크기 확인을 위해 메타데이터를 반환한다. */
     const url = await getPresignedUrl(bucket, objectKey);
     return jsonResponse({
       success: true,
@@ -69,7 +69,7 @@ export async function memoryDownload(args: MemoryDownloadInput) {
       mimeType: payload?.mimeType,
       fileSize: payload?.fileSize,
       presignedUrl: url,
-      message: "presigned URL이 생성되었습니다 (1시간 유효)",
+      message: url ? "presigned URL이 생성되었습니다 (1시간 유효)" : "로컬 저장소의 파일 정보입니다. urlOnly=false로 원본을 받으세요.",
     } as Record<string, unknown>);
   }
 

@@ -782,13 +782,17 @@ export function registerTools(
               );
             }
             const meta = unwrapMcpEnvelope(metaRaw);
-            const fileSize = meta && typeof meta === "object" ? (meta as { fileSize?: unknown }).fileSize : undefined;
+            const metadata = meta && typeof meta === "object"
+              ? meta as { fileSize?: unknown; presignedUrl?: unknown }
+              : {};
+            const { fileSize, presignedUrl } = metadata;
             if (typeof fileSize === "number" && fileSize > downloadMaxBytes) {
+              const urlHint = presignedUrl ? " · --url-only(presigned URL — 서버 내부망에서만 열림)" : "";
               await writeStderr(
                 `[${tool.name}] 파일 크기 ${fileSize} bytes 가 원격 기본 다운로드 상한 ${downloadMaxBytes} bytes ` +
                   "(ZIME_DOWNLOAD_MAX_BYTES, 기본 20MB)를 넘어 base64 로 받지 않았습니다. 대안: ZIME_DOWNLOAD_MAX_BYTES" +
-                  "(필요하면 ZIME_API_TIMEOUT_MS 도)를 올려 다시 실행 · --no-url-only 명시(상한 미적용) · " +
-                  "--url-only(presigned URL — 서버 내부망에서만 열림).\n",
+                  "(필요하면 ZIME_API_TIMEOUT_MS 도)를 올려 다시 실행 · --no-url-only 명시(상한 미적용)" +
+                  urlHint + ".\n",
               );
               process.exit(ExitCode.InputError);
             }

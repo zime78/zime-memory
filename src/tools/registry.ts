@@ -147,7 +147,7 @@ export const toolRegistry: ToolDefinition[] = [
   {
     name: "memory_download",
     description:
-      "images/files store의 바이너리를 다운로드한다. presigned URL(urlOnly:true, 1시간 유효) 또는 base64 데이터(urlOnly:false)를 반환한다. 로컬 모드 기본값은 presigned URL이다. 원격 모드(ZIME_REMOTE) CLI는 --url-only를 명시하지 않으면 API 경유 base64 데이터를 받는다 — presigned URL의 호스트가 서버 내부 MinIO 주소라 원격 클라이언트에서는 열리지 않는다. 이 기본 경로는 파일 크기가 ZIME_DOWNLOAD_MAX_BYTES(기본 20MB)를 넘으면 받지 않고 exit 2로 끝난다(--no-url-only 명시 시 상한 미적용).",
+      "images/files store의 바이너리를 다운로드한다. 원본 정보(urlOnly:true, MinIO 사용 시 presigned URL 포함) 또는 base64 데이터(urlOnly:false)를 반환한다. 원격 CLI는 기본으로 원본 크기를 먼저 확인하고 API 경유 base64 데이터를 받는다. 이 기본 경로는 파일 크기가 ZIME_DOWNLOAD_MAX_BYTES(기본 20MB)를 넘으면 받지 않고 exit 2로 끝난다(--no-url-only 명시 시 상한 미적용).",
     schema: memoryDownloadSchema,
     handler: memoryDownload,
   },

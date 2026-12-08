@@ -2,7 +2,7 @@ name: zime-memory-cli
 
 services:
   api:
-    image: "${COMPOSE_PROJECT_NAME}-runtime:4.1.1"
+    image: "${COMPOSE_PROJECT_NAME}-runtime:4.2.0"
     build: .
     init: true
     stop_grace_period: 60s
@@ -26,6 +26,7 @@ services:
       ZIME_JOB_QUEUE_DIR: /app/data/queue
       ZIME_WAIT_SYNC_TIMEOUT_MS: "150000"
       ZIME_SAFETY_BACKUP_DIR: /app/data/safety-api
+      ZIME_LOCAL_OBJECT_DIR: /app/data/objects
       SQLCIPHER_DB_PATH: /app/data/secrets.db
       ZIME_ENCRYPTION_KEY: "${ZIME_PUBLIC_DB_KEY:?Run ./zime-memory up first}"
       JIRA_MEM_ENABLED: "false"
