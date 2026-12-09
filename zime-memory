@@ -2,6 +2,7 @@
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+caller_dir="$PWD"
 cd "$root"
 config="$root/.zime-memory.env"
 compose=(docker compose --env-file "$config" -f "$root/compose.yaml")
@@ -9,6 +10,7 @@ compose=(docker compose --env-file "$config" -f "$root/compose.yaml")
 case "${1:-help}" in
   up)
     shift
+    bash "$root/scripts/build-skill.sh"
     if [[ ! -f "$config" ]]; then
       (
         umask 077
@@ -32,11 +34,20 @@ case "${1:-help}" in
   down|ps)
     exec "${compose[@]}" "$@"
     ;;
+  skill)
+    if [[ "$#" -ne 3 || "$2" != install ]]; then
+      printf '%s\n' '사용법: ./zime-memory skill install <스킬 폴더>' >&2
+      exit 1
+    fi
+    cd "$caller_dir"
+    exec bash "$root/scripts/build-skill.sh" install "$3"
+    ;;
   help|--help|-h)
     printf '%s\n' 'zime-memory 시작은 ./zime-memory up' \
       '사용 예시는 ./zime-memory save --content "저장할 메모"' \
       '검색은 ./zime-memory search --query "찾을 내용"' \
       'CLI 전체 도움말은 ./zime-memory cli --help' \
+      '에이전트 스킬 설치는 ./zime-memory skill install <스킬 폴더>' \
       '서버 중지는 ./zime-memory down'
     ;;
   *)

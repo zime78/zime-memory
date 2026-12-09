@@ -5,6 +5,8 @@ COPY package.json package-lock.json ./
 RUN npm ci --include=dev --no-audit --no-fund
 COPY tsconfig.json ./
 COPY src ./src
+COPY .agents/skills/zime-memory ./.agents/skills/zime-memory
+COPY scripts/build-skill.sh ./scripts/
 RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
 FROM qdrant/qdrant:v1.20.3

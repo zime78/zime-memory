@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+skill_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+binding="$skill_dir/.zime-memory-install"
+
+if [[ -f "$binding" ]]; then
+  {
+    IFS= read -r mode
+    IFS= read -r root
+  } < "$binding"
+else
+  root="$(cd -- "$skill_dir/../../.." && pwd -P)"
+  if [[ -f "$root/.zime-memory.env" ]]; then
+    mode=docker
+  else
+    mode=remote
+  fi
+fi
+
+case "$mode" in
+  docker)
+    if [[ -x "$root/zime-memory" && -f "$root/compose.yaml" ]]; then
+      exec "$root/zime-memory" "$@"
+    fi
+    ;;
+  remote)
+    if [[ -x "$root/dist/cli/main.js" && -f "$root/package.json" ]]; then
+      exec "$root/dist/cli/main.js" --remote "$@"
+    fi
+    ;;
+esac
+
+if [[ ! -f "$binding" && -n "${ZIME_MEMORY_CLI:-}" && ! "$ZIME_MEMORY_CLI" -ef "${BASH_SOURCE[0]}" ]]; then
+  exec "$ZIME_MEMORY_CLI" "$@"
+fi
+
+printf '%s\n' 'zime-memory 설치를 찾을 수 없습니다. 설치 폴더에서 ./zime-memory skill install <스킬 폴더>를 실행하세요.' >&2
+exit 1
