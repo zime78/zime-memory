@@ -135,7 +135,7 @@ cd "$HOME/zime-memory-v4"
 <details>
 <summary>Node.js CLI 설치와 SSH 터널 설정</summary>
 
-작업 컴퓨터에 Git, Node.js 26과 npm, OpenSSH 클라이언트가 필요합니다. Docker는 별도 서버에서 실행합니다.
+작업 컴퓨터에 Git, Node.js 26과 npm, Bash, OpenSSH 클라이언트가 필요합니다. Docker는 별도 서버에서 실행합니다.
 
 ```sh
 git clone https://github.com/zime78/zime-memory.git "$HOME/zime-memory-client"
@@ -219,7 +219,7 @@ flowchart TB
 <details>
 <summary>REST API와 저장·검색 순서 보기</summary>
 
-Claude Code나 Codex 같은 에이전트 앱은 스킬에 따라 CLI를 실행합니다. [CLI의 HTTP 클라이언트](src/cli/remoteClient.ts)는 인자를 JSON으로 보내고 `Authorization: Bearer <API 키>` 헤더를 붙입니다. [API](src/api/server.ts)는 키를 검증한 뒤 [도구 라우트](src/api/routes/tools.ts)에서 요청 인자를 확인합니다.
+에이전트는 스킬 폴더의 `scripts/zime-memory`를 호출합니다. 실행기는 설치할 때 연결한 로컬 Docker 또는 Node.js CLI로 명령을 전달합니다. [CLI의 HTTP 클라이언트](src/cli/remoteClient.ts)는 인자를 JSON으로 보내고 `Authorization: Bearer <API 키>` 헤더를 붙입니다. [API](src/api/server.ts)는 키를 검증한 뒤 [도구 라우트](src/api/routes/tools.ts)에서 요청 인자를 확인합니다.
 
 | 설치 방식 | CLI에서 API까지 |
 | --- | --- |
@@ -275,7 +275,9 @@ zime-memory/
 ├── compose.yaml                            # 포트, 볼륨, 환경변수
 ├── zime-memory                             # 로컬 설치와 Docker CLI 실행
 ├── package.json                            # Node.js 빌드 및 CLI 진입점
-├── .agents/skills/zime-memory/              # SKILL.md와 scripts/zime-memory 원본
+├── .agents/skills/zime-memory/
+│   ├── SKILL.md                            # 에이전트 사용 지침
+│   └── scripts/zime-memory                 # 연결된 설치의 CLI 실행
 ├── .claude/skills/zime-memory               # 공통 스킬을 가리키는 링크
 ├── scripts/
 │   ├── build-skill.sh                      # 스킬 생성과 프로젝트 설치
