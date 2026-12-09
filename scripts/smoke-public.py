@@ -85,6 +85,27 @@ def main():
             assert run(*compose, "exec", "-T", "api", "id", "-u").strip() != "0"
             assert run(*compose, "exec", "-T", "api", "node", "--version").strip().startswith("v26.")
             run(*compose, "exec", "-T", "api", "test", "-f", "/app/data/.qdrant-initialized")
+            generated_skill = checkout / "dist" / "skills" / "zime-memory"
+            assert (generated_skill / "SKILL.md").is_file()
+            assert os.access(generated_skill / "scripts" / "zime-memory", os.X_OK)
+            run(
+                *compose,
+                "exec",
+                "-T",
+                "api",
+                "test",
+                "-x",
+                "/app/dist/skills/zime-memory/scripts/zime-memory",
+            )
+            run(
+                *compose,
+                "exec",
+                "-T",
+                "api",
+                "test",
+                "-f",
+                "/app/dist/skills/zime-memory/SKILL.md",
+            )
             print("통과 — 비루트 컨테이너 하나, 데이터 볼륨 하나, 공개 포트 하나를 확인했습니다.", flush=True)
             skill = Path("skills/zime-memory/SKILL.md")
             assert (
@@ -100,6 +121,76 @@ def main():
             assert save.get("success") and save.get("reembedStatus") == "synced", save
             memo_id = save["id"]
             print("통과 — API에 저장한 메모를 워커가 임베딩했습니다.", flush=True)
+
+            from_image_skill = json.loads(
+                run(
+                    *compose,
+                    "exec",
+                    "-T",
+                    "-e",
+                    "ZIME_API_URL=http://127.0.0.1:7330",
+                    "api",
+                    "/app/dist/skills/zime-memory/scripts/zime-memory",
+                    "--json",
+                    "get",
+                    memo_id,
+                )
+            )
+            assert from_image_skill["id"] == memo_id
+
+            with TemporaryDirectory(prefix="zime-memory skill smoke ") as skill_temp:
+                skill_root = Path(skill_temp)
+                target = skill_root / "Installed Skill With Spaces"
+                run("./zime-memory", "skill", "install", str(target))
+                assert (target / "SKILL.md").is_file()
+                launcher = target / "scripts" / "zime-memory"
+                assert os.access(launcher, os.X_OK)
+                assert not any(target.rglob(".zime-memory.env"))
+
+                installed_files = {
+                    relative: (target / relative).read_bytes()
+                    for relative in (Path("SKILL.md"), Path("scripts/zime-memory"))
+                }
+                run("./zime-memory", "skill", "install", str(target))
+                assert all(
+                    (target / relative).read_bytes() == contents
+                    for relative, contents in installed_files.items()
+                )
+
+                unrelated = skill_root / "Unrelated Existing Skill"
+                unrelated.mkdir()
+                unrelated_marker = b"---\nname: unrelated\n---\n"
+                (unrelated / "SKILL.md").write_bytes(unrelated_marker)
+                refused = subprocess.run(
+                    ["./zime-memory", "skill", "install", str(unrelated)],
+                    cwd=checkout,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert refused.returncode != 0, refused.stdout
+                assert (unrelated / "SKILL.md").read_bytes() == unrelated_marker
+                assert not (unrelated / "scripts" / "zime-memory").exists()
+
+                launcher_environment = environment.copy()
+                launcher_environment.pop("ZIME_MEMORY_CLI", None)
+                working_directory = skill_root / "Different Working Directory"
+                working_directory.mkdir()
+                launched = subprocess.run(
+                    [str(launcher), "--json", "get", memo_id],
+                    cwd=working_directory,
+                    env=launcher_environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert launched.returncode == 0, launched.stderr
+                assert json.loads(launched.stdout)["id"] == memo_id
+            print(
+                "통과 — 스킬 번들을 외부 경로에 반복 설치하고 복사된 실행기로 같은 서버 기록을 조회했습니다.",
+                flush=True,
+            )
 
             general_total = cli("count", "--store", "general")["total"]
             image_bytes = base64.b64decode(

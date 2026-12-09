@@ -4,7 +4,14 @@
 !tsconfig.json
 !src/
 !src/**
+!.agents/
+!.agents/skills/
+!.agents/skills/zime-memory/
+!.agents/skills/zime-memory/SKILL.md
+!.agents/skills/zime-memory/scripts/
+!.agents/skills/zime-memory/scripts/zime-memory
 !scripts/
+!scripts/build-skill.sh
 !scripts/preload-model.mjs
 !scripts/start-public-stack.mjs
 !scripts/start-public-worker.sh

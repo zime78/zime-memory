@@ -6,5 +6,6 @@ dist-test/
 .env.*
 .zime-memory.env
 .zime-memory.env.*
+.zime-memory-install
 .DS_Store
 *.log

@@ -1,6 +1,6 @@
 {
   "name": "zime-memory",
-  "version": "4.2.0",
+  "version": "4.3.0",
   "description": "Qdrant memory CLI with OpenAI-compatible (m3r-serve/MLX Core) and local embeddings",
   "type": "module",
   "main": "dist/cli/main.js",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "postbuild": "chmod +x dist/cli/main.js",
+    "postbuild": "chmod +x dist/cli/main.js && bash scripts/build-skill.sh",
     "start": "node dist/cli/main.js daemon",
     "start:api": "node dist/api/server.js",
     "cli": "node dist/cli/main.js",

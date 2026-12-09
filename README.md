@@ -4,7 +4,7 @@
 
 zime-memory는 여러 AI 모델과 도구에서 작업 기록을 이어 쓰는 오픈소스 개인 메모리입니다. 내 컴퓨터나 개인 서버에 Docker로 설치하고 일반 메모, 이미지, 파일, 암호를 용도에 맞게 저장할 수 있습니다.
 
-[공개 릴리스 v4.2.0](https://github.com/zime78/zime-memory/releases/tag/v4.2.0) · [별도 서버에 설치](#별도-서버-설치)
+[공개 릴리스 v4.3.0](https://github.com/zime78/zime-memory/releases/tag/v4.3.0) · [별도 서버에 설치](#별도-서버-설치)
 
 ## 시작하기
 
@@ -23,8 +23,7 @@ cd "$HOME/zime-memory-v4"
 첫 실행에는 컨테이너 이미지를 빌드하고 검색용 모델을 내려받습니다. 설치가 끝나면 같은 터미널에서 연결을 확인하세요.
 
 ```sh
-export ZIME_MEMORY_CLI="$PWD/zime-memory"
-"$ZIME_MEMORY_CLI" --json count --store general
+./zime-memory --json count --store general
 ```
 
 응답에 `total`이 표시되면 준비된 상태입니다. 처음 설치했다면 `0`이면 정상입니다. 이제 [첫 메모 저장과 검색](#메모-저장과-검색)을 따라 해보세요.
@@ -33,50 +32,58 @@ export ZIME_MEMORY_CLI="$PWD/zime-memory"
 
 ### 여러 에이전트에서 같이 쓰기
 
-Claude Code나 Codex처럼 셸 명령을 실행할 수 있는 AI 도구를 골라 보세요. 저장할 도구와 검색할 도구에 같은 메모리 연결 설정을 사용하세요. 로컬 설치 후 새 터미널을 열었다면 `export ZIME_MEMORY_CLI="$HOME/zime-memory-v4/zime-memory"`를 실행합니다. 설치 위치를 바꿨다면 경로도 맞추세요. 별도 서버를 쓴다면 [클라이언트 연결 설정](#클라이언트-설치와-서버-연결)을 각 터미널에 적용하세요.
+`./zime-memory up`이 `dist/skills/zime-memory/`에 `SKILL.md`와 CLI 실행기 `scripts/zime-memory`를 함께 생성합니다. 설치 폴더에서 아래 명령을 실행해 평소 작업하는 프로젝트에 스킬을 연결하세요.
+
+```sh
+./zime-memory skill install "$HOME/my-project/.agents/skills/zime-memory"
+```
+
+`my-project`를 실제 프로젝트 경로로 바꾸세요. Codex는 `.agents/skills`, Claude Code는 `.claude/skills`를 사용합니다. 다른 도구에서는 해당 도구의 스킬 경로에 설치하거나 생성된 `SKILL.md` 경로를 알려 주세요. 같은 저장소를 쓸 도구에는 같은 zime-memory 설치에서 스킬을 설치하세요. 별도 서버에 접속할 때는 [클라이언트 연결 설정](#클라이언트-설치와-서버-연결)을 먼저 완료하세요.
+
+스킬 속 실행기는 작업 위치에 상관없이 연결한 Docker 또는 원격 CLI를 호출합니다. 로컬 Docker 사용 시 Bash와 Docker Compose가 필요합니다. 설치 연결에는 로컬 폴더 경로만 기록하며, 서버의 인증 키와 DB 키는 설치 폴더에 둡니다. 업데이트한 실행기를 작업 프로젝트에도 반영하려면 같은 스킬 설치 명령을 다시 실행하세요.
 
 **1. 평소 쓰는 AI 도구에 프로젝트 결정 저장을 부탁합니다.**
 
-> ZIME_MEMORY_CLI를 써서 “For CSV exports, use UTF-8 so accented characters display correctly.”를 프로젝트 메모로 저장해 줘. `--compact --wait-sync`를 사용하고 `reembedStatus`가 `synced`인지 확인해 줘.
+> zime-memory 스킬로 “For CSV exports, use UTF-8 so accented characters display correctly.”를 프로젝트 메모로 저장해 줘. 바로 다른 도구에서 찾을 수 있는지도 확인해 줘.
 
 **2. 다른 AI 도구에서 같은 결정을 다른 문장으로 찾아봅니다.**
 
-> ZIME_MEMORY_CLI로 “What encoding should the spreadsheet export use for accented text?”를 검색해 줘.
+> zime-memory 스킬로 “What encoding should the spreadsheet export use for accented text?”를 검색해 줘.
 
 검색 결과에 UTF-8을 쓰기로 한 메모가 나오면 성공입니다. 같은 방식으로 다음 세션에서 다시 쓸 빌드 명령, 해결한 오류와 그 원인, 참고 링크도 남길 수 있습니다.
-
-공통 스킬은 [`SKILL.md`](.agents/skills/zime-memory/SKILL.md)에 있습니다. 에이전트가 스킬을 자동으로 읽지 않으면 설치한 저장소의 이 파일 경로를 알려 주세요. 셸 명령을 실행할 수 있는 다른 에이전트에도 같은 CLI를 연결할 수 있습니다.
 
 <details>
 <summary>AI 도구 없이 터미널에서 저장하고 검색하기</summary>
 
+로컬 Docker 설치 폴더에서 실행하세요.
+
 ```sh
-"$ZIME_MEMORY_CLI" --json save --compact --wait-sync \
+./zime-memory --json save --compact --wait-sync \
   --content "For CSV exports, use UTF-8 so accented characters display correctly."
-"$ZIME_MEMORY_CLI" --json search \
+./zime-memory --json search \
   --query "What encoding should the spreadsheet export use for accented text?"
 ```
 
 저장 결과의 `reembedStatus`가 `synced`이면 의미 검색에도 반영된 상태입니다. 검색 결과에서 얻은 ID로 원문을 조회하거나 필요한 메모를 삭제할 수 있습니다. 아래 명령의 `MEMORY_ID`를 실제 ID로 바꾸세요.
 
 ```sh
-"$ZIME_MEMORY_CLI" --json get MEMORY_ID
+./zime-memory --json get MEMORY_ID
 ```
 
-삭제가 필요하면 같은 ID로 `"$ZIME_MEMORY_CLI" --json delete MEMORY_ID`를 실행합니다.
+삭제가 필요하면 같은 ID로 `./zime-memory --json delete MEMORY_ID`를 실행합니다.
 
 </details>
 
 ## 이미지·파일·암호 저장
 
-첨부 파일은 이미지(`images`)와 파일(`files`)로 나뉩니다. 원본은 데이터 볼륨에 저장하고, 입력한 설명으로 검색합니다. 아래는 작업 컴퓨터에서 `example.txt`를 저장하는 예시입니다.
+첨부 파일은 이미지(`images`)와 파일(`files`)로 나뉩니다. 원본은 데이터 볼륨에 저장하고, 입력한 설명으로 검색합니다. 아래는 로컬 Docker 설치 폴더의 `example.txt`를 저장하는 예시입니다.
 
 ```sh
 {
   printf '{"fileData":"'
   openssl base64 -A -in ./example.txt
   printf '"}\n'
-} | "$ZIME_MEMORY_CLI" --json save --input - --store files \
+} | ./zime-memory --json save --input - --store files \
   --original-name example.txt --mime-type text/plain \
   --description "프로젝트 설정과 빌드 명령을 정리한 메모"
 ```
@@ -84,8 +91,8 @@ Claude Code나 Codex처럼 셸 명령을 실행할 수 있는 AI 도구를 골�
 이미지는 `--store images`와 원본에 맞는 MIME 타입을 지정합니다. 검색할 때도 해당 저장소를 지정하세요. 검색 결과의 ID로 `download`를 실행하면 결과의 `data`에 base64 원본이 들어 있습니다. 기본 원격 CLI 다운로드는 원본 크기가 20 MiB를 넘으면 중단합니다.
 
 ```sh
-"$ZIME_MEMORY_CLI" --json search --store files --query "빌드 명령"
-"$ZIME_MEMORY_CLI" --json download MEMORY_ID --store files
+./zime-memory --json search --store files --query "빌드 명령"
+./zime-memory --json download MEMORY_ID --store files
 ```
 
 암호와 토큰은 `secrets` 저장소에 별도로 저장합니다. 저장에 필요한 `name`, `value`, `secretType`은 `--input -`로 JSON을 전달할 수 있습니다. `get --store secrets`는 비밀값을 반환하므로 터미널 출력과 로그를 공유할 때 주의하세요. 공통 에이전트 스킬은 일반 메모를 사용하는 용도입니다.
@@ -96,7 +103,7 @@ Claude Code나 Codex처럼 셸 명령을 실행할 수 있는 AI 도구를 골�
 | --- | --- |
 | 첫 실행이 오래 걸려요 | 이미지를 빌드하고 모델을 받는 중일 수 있습니다. 설치가 끝난 뒤 `./zime-memory ps`로 상태를 확인하세요. |
 | Docker에 연결할 수 없어요 | Docker Desktop 또는 서버의 Docker 엔진이 실행 중인지, `docker compose version`이 동작하는지 확인하세요. |
-| 새 터미널이나 AI 도구가 CLI를 못 찾아요 | 설치 폴더의 실행 파일을 가리키는 `ZIME_MEMORY_CLI`를 설정한 터미널에서 AI 도구를 시작하세요. |
+| AI 도구가 스킬을 못 찾아요 | 프로젝트에서 사용하는 도구의 스킬 폴더에 설치했는지 확인하세요. 자동으로 읽지 않으면 설치된 `SKILL.md`의 경로를 알려 주세요. |
 | 별도 서버에 접속할 수 없어요 | SSH 터널을 연 터미널이 살아 있는지 확인하세요. 다른 터미널의 `ZIME_API_URL`에는 터널의 클라이언트 포트를 지정합니다. |
 | 서버 포트가 이미 사용 중이에요 | 설치 폴더의 `.zime-memory.env`에 `ZIME_PUBLIC_PORT=17331`을 설정하고 `./zime-memory up`을 실행하세요. SSH 터널을 쓴다면 `-L` 오른쪽의 서버 포트도 바꿉니다. |
 | 방금 저장한 메모가 검색에 안 나와요 | 저장 응답의 `reembedStatus`가 `synced`인지 확인하세요. 두 AI 도구가 같은 설치나 서버를 사용 중인지도 확인하세요. |
@@ -153,11 +160,17 @@ export ZIME_API_KEY
 export ZIME_API_URL=http://127.0.0.1:27330
 export ZIME_REMOTE=true
 export ZIME_API_TIMEOUT_MS=165000
-export ZIME_MEMORY_CLI="$HOME/zime-memory-client/dist/cli/main.js"
-"$ZIME_MEMORY_CLI" --json count --store general
+cd "$HOME/zime-memory-client"
+./dist/cli/main.js --json count --store general
 ```
 
 왼쪽의 `27330`은 클라이언트 포트이고 오른쪽의 `17330`은 서버 포트입니다. 클라이언트 포트를 바꾸면 `ZIME_API_URL`도 같은 값으로 설정하세요. `count` 응답에 `total`이 표시되면 연결이 완료된 것입니다.
+
+에이전트에서도 원격 서버를 사용하려면 클라이언트 폴더에서 스킬을 설치하고, 접속 정보를 설정한 터미널에서 에이전트를 시작하세요.
+
+```sh
+./zime-memory skill install "$HOME/my-project/.agents/skills/zime-memory"
+```
 
 </details>
 
@@ -262,9 +275,10 @@ zime-memory/
 ├── compose.yaml                            # 포트, 볼륨, 환경변수
 ├── zime-memory                             # 로컬 설치와 Docker CLI 실행
 ├── package.json                            # Node.js 빌드 및 CLI 진입점
-├── .agents/skills/zime-memory/SKILL.md      # 공통 에이전트 스킬
+├── .agents/skills/zime-memory/              # SKILL.md와 scripts/zime-memory 원본
 ├── .claude/skills/zime-memory               # 공통 스킬을 가리키는 링크
 ├── scripts/
+│   ├── build-skill.sh                      # 스킬 생성과 프로젝트 설치
 │   ├── start-public-stack.mjs              # Qdrant·워커·API 시작과 종료
 │   ├── start-public-worker.sh              # 모델 준비와 워커 시작
 │   └── smoke-public.py                     # 공개 Docker 설치 통합 검사
@@ -288,7 +302,7 @@ zime-memory/
 └── test/                                   # CLI, API, 큐 회귀 테스트
 ```
 
-`npm run build`는 클라이언트 실행 파일 `dist/cli/main.js`를 생성합니다. 서버의 설치 폴더에는 최초 실행 때 `.zime-memory.env`가 만들어집니다. 컨테이너에서 볼륨에 저장하는 주요 데이터 경로는 다음과 같습니다.
+`npm run build`는 클라이언트 실행 파일 `dist/cli/main.js`를 생성합니다. Docker 이미지 빌드와 로컬 시작에도 같은 생성 스크립트를 사용해 `dist/skills/zime-memory/`에 스킬과 실행기를 구성합니다. 서버의 설치 폴더에는 최초 실행 때 `.zime-memory.env`가 만들어집니다. 컨테이너에서 볼륨에 저장하는 주요 데이터 경로는 다음과 같습니다.
 
 ```text
 /app/data/
@@ -333,7 +347,7 @@ Docker를 실행하는 컴퓨터의 설치 폴더에서 서버 상태를 확인�
 
 ## 버전 안내
 
-- **현재 버전 4.2.0**은 공개 Docker 설치에 이미지와 파일 원본 저장을 포함합니다. 업데이트할 때는 설치 폴더에서 소스를 갱신한 뒤 `./zime-memory up`을 실행하세요. 기존 `.zime-memory.env`와 데이터 볼륨을 유지합니다.
+- **현재 버전 4.3.0**은 빌드와 로컬 시작 시 CLI 실행기를 포함한 에이전트 스킬을 생성합니다. 업데이트할 때는 설치 폴더에서 소스를 갱신한 뒤 `./zime-memory up`을 실행하세요. 기존 `.zime-memory.env`와 데이터 볼륨을 유지합니다.
 
 [변경 이력](CHANGELOG.md)
 

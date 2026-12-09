@@ -2,7 +2,7 @@ name: zime-memory-cli
 
 services:
   api:
-    image: "${COMPOSE_PROJECT_NAME}-runtime:4.2.0"
+    image: "${COMPOSE_PROJECT_NAME}-runtime:4.3.0"
     build: .
     init: true
     stop_grace_period: 60s
